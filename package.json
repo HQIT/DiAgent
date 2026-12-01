@@ -19,7 +19,6 @@
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/dsh": "0.2.2-rc.3",
     "@deepseek-ai/dsh-agent": "0.2.2-rc.3",
-    "@deepseek-ai/dsh-fs-patch": "0.2.2-rc.3",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.3",
     "@deepseek-ai/dsh-mcp-client": "0.2.2-rc.3",
     "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.3",

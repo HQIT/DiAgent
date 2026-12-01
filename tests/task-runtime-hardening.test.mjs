@@ -1,8 +1,10 @@
 /** 验证无界面任务在宿主、文件与模型边界的通用运行契约。 */
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import http, { createServer } from 'node:http';
 import { fork } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { mkdir, mkdtemp, readFile, rm, writeFile, symlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -12,6 +14,7 @@ import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local';
 import { apply as hostTools } from '../dist/dsh/plugins/host-tools.js';
 import { apply as fileScope } from '../dist/dsh/plugins/task-file-scope.js';
 import { loadTaskConfig } from '../dist/task/config.js';
+import { TaskResultProtocol } from '../dist/task/result-protocol.js';
 import { writeTaskProfile } from '../dist/dsh/profile.js';
 import { apply as modelRequest } from '../dist/dsh/plugins/model-request.js';
 
@@ -65,6 +68,23 @@ test('non-JSON host errors expose a bounded single-line snippet', async context 
   assert.doesNotMatch(message, /\n/);
 });
 
+test('host errors label an unavailable HTTP status as unknown', async context => {
+  const transport = context.mock.method(http, 'request', (_url, _options, receive) => {
+    const sending = new EventEmitter();
+    sending.end = () => receive(Readable.from(['{"error_code":"transport_failure"}']));
+    return sending;
+  });
+  syncBuiltinESMExports();
+  context.after(() => { transport.mock.restore(); syncBuiltinESMExports(); });
+  let tool;
+  hostTools({ tools: { register(value) { tool = value; } } }, {
+    url: 'http://127.0.0.1:8765/tools/call', grant: 'fixture',
+    tools: [{ name: 'inspect_asset', description: 'Inspect an asset', parameters: { type: 'object' } }],
+  });
+  await assert.rejects(tool.execute({}, { callId: 'fixture-call', signal: new AbortController().signal }),
+    /Host tool failed: transport_failure \(HTTP unknown\)/);
+});
+
 async function taskFixture(context, task = {}, model = {}) {
   await mkdir(resolve('.cache'), { recursive: true });
   const directory = await mkdtemp(resolve('.cache/runtime-hardening-'));
@@ -94,6 +114,29 @@ function scopeGuard(workspace, readOnlyRoots = []) {
   return (name, args) => guard({ name, arguments: args, signal: new AbortController().signal }, () => ({ kind: 'allow' }));
 }
 
+test('task tool selection rejects patch mutation tools', async context => {
+  await assert.rejects(taskFixture(context, { tool_selection: { tool_ids: ['apply_patch'] } }), /tool_selection/);
+});
+
+for (const tool of ['shell', 'read', 'write', 'edit', 'skill', 'office', 'grep', 'glob', 'read_image']) {
+  test(`checkpointed tasks accept local tool ${tool}`, async context => {
+    const { directory, workspace, config } = await taskFixture(context);
+    const protocol = await TaskResultProtocol.open({
+      DIAGENT_TASK_PROTOCOL_DIR: join(directory, 'control'), DIAGENT_TASK_PAUSE_ON_LIMIT: 'true',
+    }, { ...config, outputDir: join(workspace, 'output'), toolIds: [tool] });
+    assert.ok(protocol.checkpoint);
+  });
+}
+
+for (const tool of ['mcp', 'publish_event', 'web', 'unapproved_business_tool', 'apply_patch']) {
+  test(`checkpointed tasks reject nonlocal or unapproved tool ${tool}`, async context => {
+    const { directory, workspace, config } = await taskFixture(context);
+    await assert.rejects(TaskResultProtocol.open({
+      DIAGENT_TASK_PROTOCOL_DIR: join(directory, 'control'), DIAGENT_TASK_PAUSE_ON_LIMIT: 'true',
+    }, { ...config, outputDir: join(workspace, 'output'), toolIds: [tool] }), /require local tools/);
+  });
+}
+
 test('file readers may use configured readonly roots while mutations stay in the workspace', async context => {
   const { workspace, skills } = await taskFixture(context);
   await writeFile(join(skills, 'guide.md'), '参考资料\n');
@@ -101,6 +144,36 @@ test('file readers may use configured readonly roots while mutations stay in the
   assert.equal((await guard('read', { file_path: join(skills, 'guide.md') })).kind, 'allow');
   assert.equal((await guard('write', { file_path: join(skills, 'new.md') })).kind, 'deny');
   assert.equal((await guard('edit', { file_path: join(skills, 'guide.md') })).kind, 'deny');
+});
+
+test('an unresolvable optional root does not block another readonly root', async context => {
+  const { directory, workspace, skills } = await taskFixture(context);
+  await writeFile(join(skills, 'guide.md'), 'approved');
+  // 普通文件的子路径不能解析为目录，模拟不可用的可选挂载根。
+  const unavailable = join(directory, 'unavailable');
+  await writeFile(unavailable, 'not a directory');
+  const guard = scopeGuard(workspace, [join(unavailable, 'missing'), skills, skills]);
+  assert.equal((await guard('read', { file_path: join(skills, 'guide.md') })).kind, 'allow');
+});
+
+test('a missing optional root does not block another readonly root', async context => {
+  const { directory, workspace, skills } = await taskFixture(context);
+  await writeFile(join(skills, 'guide.md'), 'approved');
+  const guard = scopeGuard(workspace, [join(directory, 'missing'), skills]);
+  assert.equal((await guard('read', { file_path: join(skills, 'guide.md') })).kind, 'allow');
+  assert.equal((await guard('read', { file_path: join(directory, 'missing/secret.md') })).kind, 'deny');
+});
+
+test('readonly paths may grant a single file without granting its siblings', async context => {
+  const { directory, workspace, config, home } = await taskFixture(context, {
+    tool_selection: { tool_ids: ['read'] }, read_only_paths: ['../reference.md'],
+  });
+  await writeFile(join(directory, 'reference.md'), 'approved');
+  await writeFile(join(directory, 'private.md'), 'unapproved');
+  const scope = await taskScope(config, home, workspace);
+  const guard = scopeGuard(workspace, scope.readOnlyRoots);
+  assert.equal((await guard('read', { file_path: join(directory, 'reference.md') })).kind, 'allow');
+  assert.equal((await guard('read', { file_path: join(directory, 'private.md') })).kind, 'deny');
 });
 
 test('text read rejects binary content independent of its extension while read_image is unaffected', async context => {
@@ -114,7 +187,7 @@ test('text read rejects binary content independent of its extension while read_i
   assert.equal((await guard('read_image', { file_path: path })).kind, 'allow');
 });
 
-test('all read paths use readonly roots and all patch paths require the workspace', async context => {
+test('all read paths use readonly roots', async context => {
   const { directory, workspace, skills } = await taskFixture(context);
   const guard = scopeGuard(workspace, [skills]);
   assert.equal((await guard('glob', { path: skills, pattern: '*' })).kind, 'allow');
@@ -123,9 +196,6 @@ test('all read paths use readonly roots and all patch paths require the workspac
   assert.equal((await guard('read_image', { file_path: join(directory, 'outside.png') })).kind, 'deny');
   assert.equal((await guard('grep', { path: directory, pattern: '.' })).kind, 'deny');
   assert.equal((await guard('glob', { pattern: '*' })).kind, 'allow');
-  assert.equal((await guard('apply_patch', { input: `*** Begin Patch\n*** Add File: ${join(skills, 'bad.md')}\n+bad\n*** End Patch` })).kind, 'deny');
-  assert.equal((await guard('apply_patch', { input: `*** Begin Patch\n*** Update File: local.md\n*** Move to: ${join(skills, 'bad.md')}\n@@\n-old\n+new\n*** End Patch` })).kind, 'deny');
-  assert.equal((await guard('apply_patch', { input: '*** Begin Patch\n*** Add File: local.md\n+ok\n*** End Patch' })).kind, 'allow');
 });
 
 test('readonly roots cannot authorize a symlink escaping their resolved directory', async context => {
@@ -135,13 +205,73 @@ test('readonly roots cannot authorize a symlink escaping their resolved director
   assert.equal((await scopeGuard(workspace, [skills])('read', { file_path: join(skills, 'escape/secret.txt') })).kind, 'deny');
 });
 
+async function taskScope(config, home, workspace) {
+  const rows = JSON.parse(await readFile(await writeTaskProfile(config, home, workspace), 'utf8'));
+  return rows.at(-1).insert.find(row => row.id === 'diagent-task-file-scope').config;
+}
+
+test('tasks without skill authorization cannot read the skills directory', async context => {
+  const { config, home, workspace, skills } = await taskFixture(context, { tool_selection: { tool_ids: ['read'] } });
+  await writeFile(join(skills, 'secret.md'), 'unapproved skill');
+  const scope = await taskScope(config, home, workspace);
+  assert.equal(scope.readOnlyRoots.includes(skills), false);
+  assert.equal((await scopeGuard(workspace, scope.readOnlyRoots)('read', { file_path: join(skills, 'secret.md') })).kind, 'deny');
+});
+
+test('selected skills allow real and view paths while denying sibling skills', async context => {
+  const { config, home, workspace, skills } = await taskFixture(context, {
+    tool_selection: { tool_ids: ['skill', 'read'] }, skill_names: ['alpha'],
+  });
+  await mkdir(join(skills, 'alpha'));
+  await mkdir(join(skills, 'beta'));
+  await writeFile(join(skills, 'alpha/SKILL.md'), '# Alpha');
+  await writeFile(join(skills, 'alpha/guide.md'), 'approved');
+  await writeFile(join(skills, 'beta/secret.md'), 'unapproved');
+  const scope = await taskScope(config, home, workspace);
+  const guard = scopeGuard(workspace, scope.readOnlyRoots);
+  assert.equal((await guard('read', { file_path: join(skills, 'alpha/guide.md') })).kind, 'allow');
+  assert.equal((await guard('read', { file_path: join(home, 'selected-skills/alpha/guide.md') })).kind, 'allow');
+  assert.equal((await guard('read', { file_path: join(skills, 'beta/secret.md') })).kind, 'deny');
+  assert.equal(scope.readOnlyRoots.includes(skills), false);
+});
+
+test('named subagents authorize only selected role skills from their own directory', async context => {
+  const { config, directory, home, workspace, skills } = await taskFixture(context, {
+    tool_selection: { tool_ids: ['read'] }, subagents: [{
+      name: 'reviewer', description: 'Review inputs', prompt: 'Read inputs',
+      tool_selection: { tool_ids: ['skill', 'read'] }, skill_names: ['alpha'], skills_dir: '../role-skills',
+    }],
+  });
+  const roleSkills = join(directory, 'role-skills');
+  await mkdir(join(roleSkills, 'alpha'), { recursive: true });
+  await mkdir(join(roleSkills, 'beta'));
+  await writeFile(join(roleSkills, 'alpha/SKILL.md'), '# Alpha');
+  await writeFile(join(roleSkills, 'alpha/guide.md'), 'approved');
+  await writeFile(join(roleSkills, 'beta/secret.md'), 'unapproved');
+  const scope = await taskScope(config, home, workspace);
+  const guard = scopeGuard(workspace, scope.readOnlyRoots);
+  assert.equal(scope.readOnlyRoots.includes(skills), false);
+  assert.equal(scope.readOnlyRoots.includes(roleSkills), false);
+  assert.equal((await guard('read', { file_path: join(roleSkills, 'alpha/guide.md') })).kind, 'allow');
+  assert.equal((await guard('read', { file_path: join(home, 'selected-skills-reviewer/alpha/guide.md') })).kind, 'allow');
+  assert.equal((await guard('read', { file_path: join(roleSkills, 'beta/secret.md') })).kind, 'deny');
+});
+
+test('named subagents without selected skills do not authorize the default skills directory', async context => {
+  const { config, home, workspace } = await taskFixture(context, { subagents: [{
+    name: 'reviewer', description: 'Review inputs', prompt: 'Read inputs', tool_selection: { tool_ids: [] },
+  }] });
+  assert.deepEqual((await taskScope(config, home, workspace)).readOnlyRoots, []);
+});
+
 test('task profile includes configured skill roots and relative readonly paths', async context => {
   const { config, home, workspace, skills } = await taskFixture(context, { read_only_paths: ['../reference'] });
-  config.extraSkillRoots = [skills];
+  config.extraSkillRoots = [skills, skills];
+  config.readOnlyPaths.push(skills);
   config.toolIds = ['skill'];
   const rows = JSON.parse(await readFile(await writeTaskProfile(config, home, workspace), 'utf8'));
   const scope = rows.at(-1).insert.find(row => row.id === 'diagent-task-file-scope');
-  assert.deepEqual(scope.config.readOnlyRoots, [skills, skills, resolve(workspace, '../reference')]);
+  assert.deepEqual(scope.config.readOnlyRoots, [skills, resolve(workspace, '../reference')]);
 });
 
 const binarySamples = {

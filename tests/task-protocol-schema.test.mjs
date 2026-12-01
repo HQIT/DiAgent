@@ -13,6 +13,19 @@ async function schema(name) {
   return JSON.parse(await readFile(join(root, 'schema', name), 'utf8'));
 }
 
+test('subagent tool selection rejects patch mutation tools', async () => {
+  const validate = new Ajv({ allErrors: true, strict: false }).compile(await schema('task-config.schema.json'));
+  const config = { models: { default_model: 'fixture', models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://model.test/v1',
+  } } }, task: { task: 'Inspect data', subagents: [{
+    name: 'reviewer', description: 'Review inputs', prompt: 'Read inputs',
+    tool_selection: { tool_ids: ['read'] },
+  }] } };
+  assert.equal(validate(config), true, JSON.stringify(validate.errors));
+  config.task.subagents[0].tool_selection.tool_ids = ['apply_patch'];
+  assert.equal(validate(config), false);
+});
+
 test('the task schema accepts optional runtime controls and rejects invalid field bounds', async () => {
   const validate = new Ajv({ allErrors: true, strict: false }).compile(await schema('task-config.schema.json'));
   const config = {

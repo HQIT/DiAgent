@@ -72,6 +72,7 @@ flowchart LR
 | Task 输入 | `TASK_CONFIG` 必填。DiOS 用 JSON，独立入口也读 YAML。当前稳定样例为顶层 `task` 对象与可选 `models/app`。`models.default_model`、`models.models`、`task.model` 和 `app.LLM_DEFAULT_MODEL` 决定模型解析。文档声明的 flat 形式与 `task` 字符串字段冲突，解析器会将同名键作为嵌套对象处理。fixture 先使用真实结构。 |
 | Task 执行配置 | `task.task/system_prompt/temperature/workspace/skills_dir/skill_names/mcp_config_path/tools/subagents` 和运行预算。新版一次性任务仅在显式配置时发送温度，支持 `0`；省略时采用模型提供方默认值。只读路径、产物目录提示、最大模型输出和工具并发可选项见 [README](../README.md#typescript--dsh-一次性任务试点)。MCP 路径省略时尝试默认配置，显式空字符串关闭，提供相对路径时按 workspace 解析。 |
 | Task 输出配置 | `OUTPUT_DIR` 优先于 `task.output_dir`；配置中的相对目录按 workspace 解析；都缺省时用当前目录。每次运行在根目录下另建子目录。文件名由 `output.log_file/result_file` 控制，独立默认结果 `task_result.txt`，DiOS 指定 `task_result.md`。 |
+| Task 文件与技能授权 | 受管模型下可显式选择 `shell/read/read_image/glob/grep/write/edit`；写入工具仅限 `write/edit`，路径限于工作区。只读根按实际技能授权生成，未授权 `skill` 时不开放主任务技能目录；指定技能和具名角色只开放其所选子目录，不开放同级技能。额外只读路径和可选根处理见 [README](../README.md#typescript--dsh-一次性任务试点)。检查点复用同一份工作区工具名单，并允许 `skill/office` 及受管桥明确批准的宿主工具；普通 MCP、事件及未批准工具仍拒绝。 |
 | Task 触发 | DiOS 下发 `once`。独立版还有 cron 和 interval，环境变量 `TRIGGER_MODE/CRON/INTERVAL_SECONDS` 可覆盖。现有周期模式先执行再等待。 |
 | Service 环境 | `AGENT_WORKSPACE/LLM_MODELS_CONFIG_PATH/LLM_DEFAULT_MODEL/MCP_CONFIG_PATH/AGENT_SYSTEM_PROMPT/SKILLS_DIR/DIOS_API` 与业务环境。DiOS 启容器时写入模型及 MCP 文件，运行中的配置变更如何生效需明确。 |
 | Service 会话 | 独立 service 带 `session_id` 时拼接内存历史并写回最后一条 user 与回答，默认 TTL、LRU 和历史条数上限。DiOS Chat 由 DB 重放。新版若让 DSH 保存上下文，需验证旧会话、无 ID 请求、并发与恢复，避免重复追加历史。 |

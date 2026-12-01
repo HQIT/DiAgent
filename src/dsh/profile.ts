@@ -221,13 +221,22 @@ async function namedSubagentProfile(config: TaskConfig, home: string, personaPre
  * @throws TaskConfigError 指定的 Skill 不可用，或 MCP 配置无效。
  */
 export async function writeTaskProfile(config: TaskConfig, home: string, runDirectory: string, budgetMarker?: string): Promise<string> {
-  const primarySkillRoots = config.toolIds !== undefined && !config.toolIds.includes('skill') ? []
-    : config.skillNames.length === 0 ? (config.subagents.some(role => role.skillNames.length) || config.extraSkillRoots?.length ? [] : [config.skillsDir])
+  const hasSkill = config.toolIds === undefined || config.toolIds.includes('skill');
+  const primarySkillRoots = !hasSkill ? []
+    : config.skillNames.length === 0 ? (config.subagents.length || config.extraSkillRoots?.length ? [] : [config.skillsDir])
       : await selectedSkillRoots(config.skillsDir, config.skillNames, home);
   if (config.extraSkillRoots?.length && (!config.toolIds?.includes('skill') || config.subagents.length)) {
     throw new TaskConfigError('Extra skill roots require an exclusive task skill grant');
   }
   const skillRoots = [...primarySkillRoots, ...(config.extraSkillRoots ?? [])];
+  const authorizedSkillReadRoots = [
+    ...primarySkillRoots,
+    ...(hasSkill ? config.skillNames.map(name => join(config.skillsDir, name)) : []),
+    ...config.subagents.filter(role => role.toolIds.includes('skill')).flatMap(role => {
+      const roleSkillsDir = role.skillsDir ? resolve(config.workspace, role.skillsDir) : config.skillsDir;
+      return role.skillNames.map(name => join(roleSkillsDir, name));
+    }),
+  ];
   const mcpPlugins = await mcpRows(config.mcpConfigPath);
   if (config.toolIds?.includes('mcp') && mcpPlugins.length === 0) {
     throw new TaskConfigError('task.tool_selection mcp requires at least one configured MCP server');
@@ -242,7 +251,7 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
   if (hasShell) plugins.push(localPlugin('legacy-shell', config.toolIds && { bashDelegationOnly: true }));
   plugins.push(localPlugin('task-file-scope', {
     workspace: config.workspace, officeTools: officeOperationTools,
-    readOnlyRoots: [config.skillsDir, ...(config.extraSkillRoots ?? []), ...(config.readOnlyPaths ?? [])],
+    readOnlyRoots: [...new Set([...authorizedSkillReadRoots, ...(config.extraSkillRoots ?? []), ...(config.readOnlyPaths ?? [])])],
   }));
   plugins.push(localPlugin('model-request', {
     temperature: config.temperature,

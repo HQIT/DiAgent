@@ -5,7 +5,6 @@ import type {} from '@deepseek-ai/dsh-fs';
 import type {} from '@deepseek-ai/dsh-working-directory';
 import type { FsTarget } from '@deepseek-ai/dsh-fs';
 import { taskFileTools, taskMutatingFileTools } from '../../task/config.js';
-import { parsePatch } from '@deepseek-ai/dsh-fs-patch';
 
 export const name = 'diagent-task-file-scope';
 export const inject = ['tools', 'fs', 'workingDirectory'];
@@ -44,23 +43,28 @@ export function apply(ctx: Context, { workspace, officeTools = [], readOnlyRoots
     if (taskFileTools.includes(execution.name) && 'file_path' in args) path = args.file_path;
     if (['glob', 'grep'].includes(execution.name)) path = 'path' in args ? args.path : '.';
     if (officeTools.includes(execution.name) && 'input' in args) path = args.input;
-    let paths = typeof path === 'string' ? [path] : [];
-    if (execution.name === 'apply_patch' && 'input' in args && typeof args.input === 'string') {
-      paths = parsePatch(args.input).flatMap(op => op.kind === 'update' && op.moveTo ? [op.path, op.moveTo] : [op.path]);
-    }
+    const paths = typeof path === 'string' ? [path] : [];
     if (!paths.length) return next();
     const { agent, signal } = execution;
     const cwd = agent ? await ctx.workingDirectory.ensure(agent, signal) : undefined;
     const root = await ctx.fs.resolve(workspace, { signal });
     const mutating = taskMutatingFileTools.includes(execution.name);
-    for (const path of paths) {
-      const target = await ctx.fs.resolve(path, { cwd, signal });
-      let allowed = ctx.fs.contains(root, target);
-      if (!allowed && !mutating) {
-        for (const directory of readOnlyRoots) {
-          if (ctx.fs.contains(await ctx.fs.resolve(directory, { signal }), target)) { allowed = true; break; }
+    const resolvedReadOnlyRoots: FsTarget[] = [];
+    if (!mutating) {
+      for (const directory of new Set(readOnlyRoots)) {
+        try {
+          const target = await ctx.fs.resolve(directory, { signal });
+          if (await ctx.fs.stat(target, signal)) resolvedReadOnlyRoots.push(target);
+        } catch {
+          // 可选只读挂载不可用时不授予权限；取消仍须立即传递。
+          signal.throwIfAborted();
         }
       }
+    }
+    for (const path of paths) {
+      const target = await ctx.fs.resolve(path, { cwd, signal });
+      const allowed = ctx.fs.contains(root, target)
+        || resolvedReadOnlyRoots.some(directory => ctx.fs.contains(directory, target));
       if (!allowed) {
         return { kind: 'deny', reason: mutating ? 'Task file tools only operate inside the workspace'
           : 'Task file tools can only read inside the workspace or configured read-only roots' };

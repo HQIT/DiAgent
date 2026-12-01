@@ -36,7 +36,7 @@ function hostError(status: number | undefined, result: unknown, raw?: string): E
     || errorText('recovery' in fields ? fields.recovery : undefined, 320);
   const retryable = 'retryable' in fields && typeof fields.retryable === 'boolean'
     ? '; retryable=' + fields.retryable : '';
-  return new Error((`Host tool failed: ${code} (HTTP ${status})`
+  return new Error((`Host tool failed: ${code} (HTTP ${status ?? 'unknown'})`
     + (message ? '; ' + message : '') + (hint ? '; hint: ' + hint : '') + retryable
     + (raw ? '; response: ' + errorText(raw, 384) : '')).slice(0, 1024));
 }

@@ -6,7 +6,7 @@ import type { HostToolDescriptor } from '../dsh/plugins/host-tools.js';
 
 type ConfigObject = Record<string, unknown>;
 /** DSH 文件工具使用本地工作区，并受任务的路径限制。 */
-export const taskMutatingFileTools = ['write', 'edit', 'apply_patch'];
+export const taskMutatingFileTools = ['write', 'edit'];
 /** 原生文件工具共享路径守卫，读取工具可以访问额外的只读目录。 */
 export const taskFileTools = ['read', 'read_image', 'glob', 'grep', ...taskMutatingFileTools];
 /** 只能在已隔离模型凭据的任务中显式启用的工作区工具。 */

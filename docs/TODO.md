@@ -21,6 +21,10 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 当前 ticket
 
+- [x] 收紧任务工具与技能读取授权，并统一检查点本地工具名单。按配置/schema、检查点、技能路径和宿主错误边界逐项红绿验证；代码/HLD 双审及本地回归通过。Linux 容器复验、提交和推送由父 Agent 执行。
+
+  2026-12-01 本地验收：移除额外文件变更工具及其直接依赖，锁文件与引入直接依赖前一致；检查点复用工作区工具名单。技能读取仅授权所选真实目录及私有视图，具名角色不开放整个技能根，只读根去重并容忍缺失/解析失败。宿主错误缺少 HTTP 状态时输出 `unknown`。配置/schema、三个读取工具检查点、技能隔离、只读根去重和解析异常、宿主错误均已红绿验证。Node 24.18.0 `npm.cmd run build` 通过；指定五个测试文件 99 项，95 通过、4 项 Linux 专用跳过、0 失败；`git diff --check` 通过。两路独立评审均通过；评审发现的单文件只读授权回归已补红绿测试修复，代码 reviewer 独立复跑 20 项通过，HLD reviewer 独立复跑三个可选根/单文件用例通过。保留任务级技能目录并集和路径检查/打开分步边界，不引入角色间独立文件 ACL。
+
 - [x] 剥离 DiOS 私有路径、Token 与默认配置耦合，保留 DiOS 兼容格式。通用 MCP 支持宿主 URL、token 和 headers，旧格式接受安全 Bearer Token；模型刷新桥复用同一校验。Task 协议目录或模型 socket 默认关闭 DiOS 事件，显式开关及旧任务默认值保留。Service 支持部署监听地址、端口和单轮超时，403 文案面向通用宿主。
 
   2026-12-01 验收：新增 75 个参数化用例，通用 URL、headers、旧格式 JWT、事件默认值、超时和 403 均先见红再通过；Windows 校验覆盖 JWT、UUID、`sk-*`、43 字符及非法凭据，Linux 刷新集成用例已补。`npm run build` 通过；`node --test --test-concurrency=1` 运行 `test:service`、`test:task` 和 `test:task-api` 对应十个测试文件。最终按文件计 159 项：141 通过、18 平台跳过、0 失败。首轮既有取消 SSE 测试因 Windows 工作目录清理 `EBUSY` 失败，修改前 Service 也复现；仅为测试 fixture 增加有界清理重试后，Service 整文件重跑 64 通过、11 跳过，其余九文件 77 通过、7 跳过。
@@ -29,7 +33,7 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 - [x] 剥离 DiOS 耦合 Linux 复验：使用本地 `chatecnu/diagent-office-runtime:0.2` 镜像挂载编译后的 `dist/`、`tests/`、`schema/`、`docs/` 运行 9 个核心测试文件（152 项）：**149 通过、1 项非 Linux 专用跳过**；全部 18 项在 Windows 跳过的 Linux 专属用例（含 UID 65534 broker 的 JWT 刷新换取 UUID、Unix Socket、Service Shell/工具流/并发、跨进程检查点与宿主工具恢复）均在 Linux 容器通过。另 2 项未通过属于挂载/镜像差异（未挂 `workspace/` 致 schema 用例缺样例文件；`office-runtime` 已裁剪 SDK 内置 Office 工具，完整 `task` 目标镜像发布时由操作者补跑该条）。
 
-- [x] 通用无界面任务运行时加固（I-06 → I-11，按顺序验收）。六项逐项完成红绿测试及代码/HLD 双审，未增加任何业务专用逻辑或扩展名判断：错误翻译保留在宿主适配边界并有界透传 `statusCode`/`error_code`/`message`/`hint`；文件边界区分写/只读工具并支持只读根，文本 `read` 复用 SDK 做 8192 字节通用二进制嗅探；Task profile 关闭桌面展示/文件引用与 Harness 身份提示，新增可选 `append_output_dir_hint`；`temperature` 不再强注 `0.7`、新增可选 `model.max_tokens` 与 `task.max_parallel_tools`（保留 `agent-loop` `agents: []`）；受管模型桥文本请求上限提至 `16 MiB`（图像 `32 MiB`、宿主调用 `256 KiB`）。
+- [x] 通用无界面任务运行时加固。六项逐项完成红绿测试及代码/HLD 双审，未增加任何业务专用逻辑或扩展名判断：错误翻译保留在宿主适配边界并有界透传 `statusCode`/`error_code`/`message`/`hint`；文件边界区分写/只读工具并支持只读根，文本 `read` 复用 SDK 做 8192 字节通用二进制嗅探；Task profile 关闭桌面展示/文件引用与 Harness 身份提示，新增可选 `append_output_dir_hint`；`temperature` 不再强注 `0.7`、新增可选 `model.max_tokens` 与 `task.max_parallel_tools`（保留 `agent-loop` `agents: []`）；受管模型桥文本请求上限提至 `16 MiB`（图像 `32 MiB`、宿主调用 `256 KiB`）。
 
   验收证据（2026-12-01）：Windows Node 24 `npm run build` 通过、新增运行时与 schema 测试 **57/57**；使用本地 `chatecnu/diagent-office-runtime:0.2` Linux 容器挂载 `dist/`、`tests/`、`schema/` 运行完整 `test:task` 9 文件（100 项）**98 通过**（含全部 57 项新增用例、跨进程检查点与宿主工具恢复、10 项 `publish_event` 及 16/32 MiB 模型桥测试；另 2 项同属 `workspace/` 未挂载与 `office-runtime` 裁剪 `tool-office` 的镜像差异）。完整 `task` 目标镜像发布与真实模型 wire 回归待操作者合并后验收。
 
