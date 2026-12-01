@@ -16,9 +16,9 @@ import type { TaskConfig } from './config.js';
 export { isSafeBearerToken } from '../bearer-token.js';
 
 const brokerUid = 65534;
-const textRequestLimit = 1024 * 1024;
+const textRequestLimit = 16 * 1024 * 1024;
 // DSH 发送 Base64 图像时，需要为原始图片预算和消息结构预留空间。
-const imageRequestLimit = 32 * textRequestLimit;
+const imageRequestLimit = 32 * 1024 * 1024;
 
 /** 宿主提供的受管模型入口；socket 与 refresh 至少设置一个。 */
 export interface TaskModelBridgeOptions {

@@ -21,6 +21,26 @@ interface HostToolConfig {
 // 宿主允许 64 KiB 原始文本；JSON 对控制字符最多使用六字节转义，另留信封空间。
 const responseLimit = 6 * 64 * 1024 + 1024;
 
+/** 宿主诊断只保留有限长的单行文本，避免控制字符和原始响应淹没工具结果。 */
+function errorText(value: unknown, limit: number): string {
+  return typeof value === 'string' ? value.slice(0, limit).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim() : '';
+}
+
+function hostError(status: number | undefined, result: unknown, raw?: string): Error {
+  const fields = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+  const code = 'error_code' in fields && typeof fields.error_code === 'string'
+    && /^[A-Za-z0-9_.:-]{1,128}$/.test(fields.error_code) ? fields.error_code : 'host_tool_failed';
+  const message = errorText('message' in fields ? fields.message : undefined, 320)
+    || errorText('detail' in fields ? fields.detail : undefined, 320);
+  const hint = errorText('hint' in fields ? fields.hint : undefined, 320)
+    || errorText('recovery' in fields ? fields.recovery : undefined, 320);
+  const retryable = 'retryable' in fields && typeof fields.retryable === 'boolean'
+    ? '; retryable=' + fields.retryable : '';
+  return new Error((`Host tool failed: ${code} (HTTP ${status ?? 'unknown'})`
+    + (message ? '; ' + message : '') + (hint ? '; hint: ' + hint : '') + retryable
+    + (raw ? '; response: ' + errorText(raw, 384) : '')).slice(0, 1024));
+}
+
 /** 不自动重试或重定向；不确定外部副作用由宿主持久记录决定能否恢复。 */
 async function invoke(
   config: HostToolConfig, tool: string, args: unknown, callId: string, signal: AbortSignal,
@@ -44,18 +64,16 @@ async function invoke(
           }
           chunks.push(bytes);
         }
+        const raw = Buffer.concat(chunks).toString('utf8');
         let result: unknown;
         try {
-          result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          result = JSON.parse(raw);
         } catch {
+          if (response.statusCode !== 200) throw hostError(response.statusCode, undefined, raw);
           throw new Error('Host tool returned an invalid response');
         }
+        if (response.statusCode !== 200) throw hostError(response.statusCode, result);
         if (!result || typeof result !== 'object') throw new Error('Host tool returned an invalid response');
-        if (response.statusCode !== 200) {
-          const code = 'error_code' in result && typeof result.error_code === 'string'
-            && /^[a-z_]{1,64}$/.test(result.error_code) ? result.error_code : 'host_tool_failed';
-          throw new Error('Host tool failed: ' + code);
-        }
         if (!('result' in result) || typeof result.result !== 'string') {
           throw new Error('Host tool returned an invalid response');
         }

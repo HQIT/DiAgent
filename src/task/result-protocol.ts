@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { PersistentDshTurn } from '../dsh/task-runtime.js';
-import { TaskConfigError, type TaskConfig } from './config.js';
+import { taskWorkspaceTools, TaskConfigError, type TaskConfig } from './config.js';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const toolCallId = /^[\w.:-]{1,128}$/;
@@ -27,7 +27,7 @@ export class TaskResultProtocol {
     const directory = env.DIAGENT_TASK_PROTOCOL_DIR;
     const resume = env.DIAGENT_TASK_RESUME_SESSION;
     const canPause = env.DIAGENT_TASK_PAUSE_ON_LIMIT === 'true';
-    const localTools = new Set(['shell', 'read', 'write', 'edit', 'skill', 'office']);
+    const localTools = new Set([...taskWorkspaceTools, 'skill', 'office']);
     if (env.DIAGENT_TASK_HOST_TOOL_BRIDGE === 'true'
         && (config.managedModelSocket || config.managedModelRefresh)) {
       config.hostTools?.forEach(tool => localTools.add(tool.name));

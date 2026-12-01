@@ -71,7 +71,9 @@ npm run test:task
 
 本地运行时，先执行 `npm run build`，设置 `TASK_CONFIG` 指向一次性任务的 JSON/YAML 文件，再执行 `npm run task:dsh`。用 `docker compose build agent-task` 构建 `dios-diagent-task:dsh-dev`。两个 Compose 服务共用 `docker/agent-task-dsh/Dockerfile`，分别构建 `task` 和 `service` 目标。
 
-试点支持 OpenAI-compatible 模型、指定 Skills 与 Streamable HTTP MCP，保留配置的结果文件名和任务退出码。一次性任务的每轮模型请求使用 `task.temperature`，允许显式设置为 `0`，省略时沿用旧版默认值 `0.7`。具名子 Agent 的存量配置、独立触发器及 Chat/SSE 按兼容基线验收。 [v0.1 兼容基线](docs/2026-11-diagent-v0.1-compatibility-baseline.md)
+试点支持 OpenAI-compatible 模型、指定 Skills 与 Streamable HTTP MCP，保留配置的结果文件名和任务退出码。一次性任务的每轮模型请求仅在配置 `task.temperature` 时发送温度，范围为 0–2，允许显式 `0`；省略时由模型提供方决定。具名子 Agent 的存量配置、独立触发器及 Chat/SSE 按兼容基线验收。 [v0.1 兼容基线](docs/2026-11-diagent-v0.1-compatibility-baseline.md)
+
+Task profile 关闭桌面展示和文件引用提示，不注入 Harness 身份。`task.append_output_dir_hint` 默认 `true`，为主 Agent 和具名子 Agent 追加运行产物目录；设为 `false` 后由调用方的提示词约定目录，运行器仍按原输出配置收集结果。
 
 ### 独立任务 HTTP 接口
 
@@ -123,9 +125,11 @@ npm run test:task
 
 对支持图片输入的模型，在 `models.models.<模型别名>` 设置 `"input_modalities": ["text", "image"]`。省略该字段时，DSH 按原有规则解析模型输入能力。
 
-显式 Office 授权要求 Linux task 镜像和受管模型入口：`DIAGENT_TASK_MODEL_SOCKET` 指向宿主 Unix socket，或 `DIAGENT_TASK_MODEL_REFRESH_PATH` 指向受管模型授权文件，适用于一次性 CLI 入口。独立任务 HTTP 控制器缺少受管模型代理，提交显式 `office` profile 时会返回配置错误。Office 工具的输入限于任务工作区，转换和重算的临时文件可经单独授权的 `shell` 复制到工作区。Linux task 镜像提供中西文字体及 `python-docx`、`python-pptx` 和 `openpyxl`。自定义 Skills 需要单独选择 `skill` 并填写 `task.skill_names`。配置具名子 Agent 时，共用的 Office Skills 提供器关闭，任务启动会拒绝显式 `office` 授权。Office 文件写入任务工作区，DiOS 当前登记 Markdown 结果。
+可选的 `models.models.<模型别名>.max_tokens` 为正安全整数，用于模型最大输出和 DSH 压缩时的完成 Token 预留。省略时保留 SDK 默认行为。受管模型桥接受最多 16 MiB 文本请求或 32 MiB 图片路由请求；宿主工具调用上限仍为 256 KiB。
 
-开启 DiOS 的任务模型代理（Unix socket 或刷新路径）后，可显式授予 `shell`、`read`、`write` 和 `edit`。原生文件工具检查任务工作区路径，写入及 Shell 由 DSH 使用工作区写入策略执行。Shell 可读取和修改沙箱允许的文件。刷新凭据由独立 UID 的本地进程读取，引导文件在 DSH 启动前销毁。此模式使用带 `org.hqit.diagent.task-model-refresh=1` 的 Linux 镜像和默认非特权 Docker 配置。
+显式 Office 授权要求 Linux task 镜像和受管模型入口：`DIAGENT_TASK_MODEL_SOCKET` 指向宿主 Unix socket，或 `DIAGENT_TASK_MODEL_REFRESH_PATH` 指向受管模型授权文件，适用于一次性 CLI 入口。独立任务 HTTP 控制器缺少受管模型代理，提交显式 `office` profile 时会返回配置错误。Office 工具的输入可来自任务工作区或已配置的只读根，转换和重算的临时文件可经单独授权的 `shell` 复制到工作区。Linux task 镜像提供中西文字体及 `python-docx`、`python-pptx` 和 `openpyxl`。自定义 Skills 需要单独选择 `skill` 并填写 `task.skill_names`。配置具名子 Agent 时，共用的 Office Skills 提供器关闭，任务启动会拒绝显式 `office` 授权。Office 文件写入任务工作区，DiOS 当前登记 Markdown 结果。
+
+开启 DiOS 的任务模型代理（Unix socket 或刷新路径）后，可显式授予 `shell`、`read`、`read_image`、`glob`、`grep`、`write` 和 `edit`。文件写入和编辑的路径限于工作区；读取、图片读取、搜索和已装配操作工具的输入可来自工作区、获准的技能目录、`extra_skill_roots` 或 `task.read_only_paths` 声明的只读根。仅授权 `skill` 时才加入主任务技能目录；指定 `skill_names` 时只开放所选技能子目录及其私有视图，不开放同级其他技能。具名子 Agent 只加入显式选择的角色技能子目录。只读根会去重，不存在或无法解析的可选根不会阻断其他有效根。`read_only_paths` 为非空路径字符串数组，相对路径按 workspace 解析；只开放容器内已存在的挂载，不创建挂载或扩大 Shell 权限。符号链接按规范化后的实际路径检查。原生 `read` 最多探测前 8192 字节，通过 NUL、通用文件签名和控制字节比例拒绝二进制内容，不按扩展名判断；`read_image` 不做文本内容检查。路径校验与实际打开仍是分步操作。写入及 Shell 由 DSH 使用工作区写入策略执行。Shell 可读取和修改沙箱允许的文件。刷新凭据由独立 UID 的本地进程读取，引导文件在 DSH 启动前销毁。此模式使用带 `org.hqit.diagent.task-model-refresh=1` 的 Linux 镜像和默认非特权 Docker 配置。
 
 `task.subagents` 可配置具名子 Agent。每项填写唯一的 `name`、供主 Agent 选择时参考的 `description`、子 Agent 的 `prompt` 和 `tool_selection.tool_ids`。空工具名单只启用子 Agent 的文本推理。选择 `read`、`write` 或 `edit` 时需开启受管模型入口（Unix socket 或刷新路径）。
 
@@ -147,6 +151,8 @@ npm run test:task
 独立部署时，在启动 DiAgent 的环境设置 `DIAGENT_ENABLE_DIOS_EVENTS=false`，模型的工具列表中就不会出现 `publish_event`。该变量只接受 `true` 和 `false`，其他值会在任务启动时报告配置错误。省略时默认启用，以兼容现有 DiOS 任务。
 
 可选的 `task.max_tool_rounds` 为正整数。模型在同一步尝试一个或多个工具调用时，共用一个轮次额度。超额的调用会在执行前被拒绝，模型仍可根据已有结果完成回答。模型若持续尝试，任务仍受 `task.recursion_limit` 和运行超时限制。
+
+可选的 `task.max_parallel_tools` 为 1–128 的整数，限制每个 Agent 单批工具调用的并发数。省略时使用 DSH 默认值；具名子 Agent 分别遵循同一上限。
 
 Linux 一次性任务提供旧名 `shell(command, cwd?, timeout?)`。相对工作目录以任务工作区为起点，超时单位为秒，默认 300 秒、最长 1800 秒。命令由 DSH Bash 前台执行，返回旧版的 `exit_code`、`stdout` 和 `stderr` 文本。命令使用 DSH 的非登录 Bash、权限策略、环境变量过滤和输出截尾规则。依赖登录环境或特定输出截断行为的存量调用仍须验证。
 
@@ -247,6 +253,7 @@ docker compose up --build agent-task
 | `models.<id>.api_key` | string | 否 | API 密钥 |
 | `models.<id>.display_name` | string | 否 | 显示名称 |
 | `models.<id>.context_length` | number | 否 | 上下文长度 |
+| `models.<id>.max_tokens` | integer | 否 | 最大输出及压缩预留 Token，正安全整数 |
 
 ### task 配置
 
@@ -284,7 +291,9 @@ docker compose up --build agent-task
 |------|------|------|--------|------|
 | `task` | string | 是 | - | 任务描述，作为用户消息传给 Agent |
 | `model` | string | 否 | `default_model` | 使用的模型 ID |
-| `temperature` | number | 否 | `0.7` | 生成温度 (0-2) |
+| `temperature` | number | 否 | 模型提供方默认值 | 显式设置时发送生成温度 (0-2) |
+| `append_output_dir_hint` | boolean | 否 | `true` | 是否向主 Agent 和子 Agent 追加产物目录提示 |
+| `max_parallel_tools` | integer | 否 | DSH 默认值 | 每个 Agent 单批工具并发上限 (1-128) |
 | `system_prompt` | string | 否 | 内置提示词 | 自定义系统提示词 |
 | `recursion_limit` | number | 否 | `100` | Agent 递归/步数上限 |
 
@@ -294,6 +303,7 @@ docker compose up --build agent-task
 |------|------|------|--------|------|
 | `workspace` | string | 否 | `workspace` | 工作区根目录（容器内路径，如 `/workspace`） |
 | `skills_dir` | string | 否 | `skills` | Skills 目录名（相对 workspace） |
+| `read_only_paths` | array | 否 | `[]` | 额外只读路径；相对路径按 workspace 解析 |
 | `skill_names` | array | 否 | `[]` | 启用的技能列表，空表示启用全部 |
 | `mcp_config_path` | string | 否 | `""` | MCP 配置文件路径（相对 workspace），空表示不使用 MCP |
 | `tools` | array | 否 | 省略 | MCP 工具原始名称列表。省略启用全部，空数组关闭 MCP 工具 |

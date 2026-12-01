@@ -6,7 +6,9 @@ import type { HostToolDescriptor } from '../dsh/plugins/host-tools.js';
 
 type ConfigObject = Record<string, unknown>;
 /** DSH 文件工具使用本地工作区，并受任务的路径限制。 */
-export const taskFileTools = ['read', 'write', 'edit'];
+export const taskMutatingFileTools = ['write', 'edit'];
+/** 原生文件工具共享路径守卫，读取工具可以访问额外的只读目录。 */
+export const taskFileTools = ['read', 'read_image', 'glob', 'grep', ...taskMutatingFileTools];
 /** 只能在已隔离模型凭据的任务中显式启用的工作区工具。 */
 export const taskWorkspaceTools = ['shell', ...taskFileTools];
 
@@ -36,12 +38,15 @@ export interface TaskConfig {
   logFile: string;
   stepLimit: number;
   maxToolRounds?: number;
-  temperature: number;
+  maxParallelToolCalls?: number;
+  temperature?: number;
   skillsDir: string;
   skillNames: string[];
   toolIds?: string[];
   hostTools?: HostToolDescriptor[];
   extraSkillRoots?: string[];
+  readOnlyPaths?: string[];
+  appendOutputDirHint?: boolean;
   subagents: TaskSubagent[];
   mcpToolNames: string[];
   mcpConfigPath?: string;
@@ -54,6 +59,7 @@ export interface TaskConfig {
     baseURL: string;
     apiKey: string;
     contextWindow?: number;
+    maxTokens?: number;
     inputModalities?: string[];
   };
 }
@@ -127,6 +133,7 @@ export function parseModelConfig(
     apiKey: text(model.api_key || fallbackApiKey, 'model.api_key', 'not-needed'),
     contextWindow: model.context_length == null ? undefined
       : positiveInteger(model.context_length, 'model.context_length'),
+    ...(model.max_tokens == null ? {} : { maxTokens: positiveInteger(model.max_tokens, 'model.max_tokens') }),
     ...(inputModalities ? { inputModalities } : {}),
   };
 }
@@ -199,7 +206,7 @@ function parseSubagents(
     }
     const toolIds = [...new Set(stringList(selection.tool_ids, field + '.tool_selection.tool_ids'))];
     if (toolIds.some(id => !['skill', 'mcp', ...taskFileTools].includes(id))) {
-      throw new TaskConfigError(field + '.tool_selection can only select skill, mcp, read, write, or edit');
+      throw new TaskConfigError(field + '.tool_selection can only select skill, mcp, or native file tools');
     }
     if (toolIds.some(id => taskFileTools.includes(id)) && !managedModel) {
       throw new TaskConfigError('Subagent file tools require the managed task model bridge');
@@ -294,6 +301,10 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
   if (hostTools && subagents.length) throw new TaskConfigError('Host tools cannot be enabled with named subagents');
 
   const skillsDir = resolve(workspace, text(task.skills_dir, 'task.skills_dir', 'skills'));
+  const readOnlyPaths = [...new Set(stringList(task.read_only_paths, 'task.read_only_paths').map(path => {
+    if (!path.trim() || path.includes('\0')) throw new TaskConfigError('task.read_only_paths must contain nonempty paths');
+    return resolve(workspace, path);
+  }))];
   const skillNames = [...new Set(stringList(task.skill_names, 'task.skill_names'))];
   const extraSkillRoots = [...new Set(stringList(task.extra_skill_roots, 'task.extra_skill_roots').map(path => resolve(workspace, path)))];
   if (extraSkillRoots.length > 32 || (extraSkillRoots.length && (env.DIAGENT_TASK_CUSTOM_SKILLS !== 'true' || subagents.length))) {
@@ -360,6 +371,14 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
   }
 
   const temperature = task.temperature;
+  const maxParallelToolCalls = task.max_parallel_tools == null ? undefined
+    : positiveInteger(task.max_parallel_tools, 'task.max_parallel_tools');
+  if (maxParallelToolCalls !== undefined && maxParallelToolCalls > 128) {
+    throw new TaskConfigError('task.max_parallel_tools must be between 1 and 128');
+  }
+  if (task.append_output_dir_hint != null && typeof task.append_output_dir_hint !== 'boolean') {
+    throw new TaskConfigError('task.append_output_dir_hint must be a boolean');
+  }
   if (temperature != null && (typeof temperature !== 'number'
     || !Number.isFinite(temperature) || temperature < 0 || temperature > 2)) {
     throw new TaskConfigError('task.temperature must be a number between 0 and 2');
@@ -384,12 +403,15 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
     stepLimit: positiveInteger(task.recursion_limit ?? 100, 'task.recursion_limit'),
     maxToolRounds: task.max_tool_rounds == null
       ? undefined : positiveInteger(task.max_tool_rounds, 'task.max_tool_rounds'),
-    temperature: temperature ?? 0.7,
+    maxParallelToolCalls,
+    temperature: temperature ?? undefined,
     skillsDir,
     skillNames,
     toolIds,
     hostTools,
     extraSkillRoots,
+    readOnlyPaths,
+    appendOutputDirHint: task.append_output_dir_hint ?? true,
     subagents,
     mcpToolNames: selectedTools,
     mcpConfigPath,

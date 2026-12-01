@@ -97,7 +97,7 @@ test('a declared image input reaches the DSH model profile', () => {
   assert.deepEqual(row.config.providers['diagent-model'].models[0].input, ['text', 'image']);
 });
 
-test('the managed model bridge forwards a large image request only for an image route', {
+test('the managed model bridge accepts large request bodies for both text and image routes', {
   skip: process.platform !== 'linux' || process.getuid?.() !== 0,
 }, async () => {
   await using upstream = createServer((request, response) => {
@@ -127,7 +127,7 @@ test('the managed model bridge forwards a large image request only for an image 
     statuses.push(result.status);
     await result.body?.cancel();
   }
-  assert.deepEqual(statuses, [413, 200]);
+  assert.deepEqual(statuses, [200, 200]);
 });
 
 test('a managed model socket forwards inference and host tools without a refresh file', {
@@ -566,7 +566,7 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
         ['office_convert', 'office_recalculate', 'office_render', 'shell', 'skill']);
       assert.match(office.result, /python-pptx/);
       assert.match(office.result, /Test instructions/);
-      assert.match(office.result, /Task file tools only operate inside the workspace/);
+      assert.match(office.result, /Task file tools can only read inside the workspace or configured read-only roots/);
 
       const reviewer = {
         name: 'reviewer', description: 'Review the submitted artifact',
@@ -760,7 +760,7 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
     assert.ok(visibleTools.includes('read'), 'Selecting MCP tools must preserve the built-in file reader');
     assert.ok(!mcpRequests.some(request => request.name === 'unselected'),
       'Calling a hidden tool must not reach the MCP server');
-    assert.equal(modelRequests[0].temperature, 0.7, 'Omitting temperature must preserve the legacy task default');
+    assert.equal(modelRequests[0].temperature, undefined, 'Omitting temperature must preserve the model provider default');
     assert.deepEqual(modelRequests.slice(requestCount).map(request => request.temperature), [0, 0],
       'Explicit zero temperature must be sent for the initial request and tool continuation');
 
