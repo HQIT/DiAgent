@@ -33,6 +33,16 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 当前 ticket
 
+- [x] 压缩事件去重、压缩阈值配置、显式步数暂停/失败与通用循环守卫。按 `observe` 文件协议、配置/schema、生成 profile 和 Cordis 工具执行钩子逐项红绿验证；未注入步数倒计时或收尾提示，未修改开发依赖目录。Linux 容器复验及提交发布由操作者执行。
+
+  2026-12-02 验收：历史 `tool/result` 替换先复现重复 `tool_finished`，过滤非 append 后通过；无 surfaceOp 及显式 append 保持原事件。128K 模型的压缩补丁先缺失而失败，装配后验证 `0.85 / 15360`；1M headroom 封顶 65536，显式覆盖、未配置时不补丁和非法边界均通过。实际 DSH 构造器覆盖零 headroom、低比例及小窗口。Task 新字段全部可选；Task 默认步数 200，Chat 保持 100。显式 pause 沿用协议目录与本地工具安全约束，显式 fail 优先环境变量且拒绝恢复会话。请求前插件始终执行步数限制，真实 DSH 子进程验证 fail 模式上游仅收到一次请求，结果为 `failed / step_limit`。
+
+  循环守卫逐项红绿：递增文件名且输出不变时第三次结果告警、第五次调用前拒绝；相同错误（含变化行号）第三次告警、第四次拒绝；双循环第六次结果告警、第八次调用前拒绝；正常输出中的编号/字节数递增不误报；内部嵌套委派（`execution.parent`）不双重计数或误触发双循环。不同输出/工具、Agent 隔离、关闭开关、参数排序、拒绝后保持阻断、并行不同输出及扩展窗口均有测试。每 Agent 仅保留有界哈希摘要；大于 8192 字符及非文本结果保守清空历史，避免截断采样把进展误判为相同输出。真实 DSH 工具管线验证告警进入后续模型上下文、第五次工具调用返回守卫拒绝。
+
+  四项功能分别完成独立代码/HLD 双审，最终均通过，无剩余阻塞。评审发现并红绿修复 DSH 零 headroom 的摘要正整数约束、低触发比例与默认保留比例冲突、工具名数字后缀误合并、高告警阈值先被特殊模式阻断、内部嵌套委派双重计数以及正常输出数字归一化误报等问题。继续复用 `TaskResultProtocol.observe/open`、Task/Chat 的 `writeProfile`、`model-request` 及 Cordis pre/post 工具钩子；没有业务类型判断，也未引入策略注册表或预算管理层。并行已放行调用无法撤回、错误输出数字归一化和长/非文本跳过属于已记录的启发式边界。
+
+  验证证据（2026-12-02）：`npm run build` 通过；Linux 容器（`chatecnu/diagent-office-runtime:0.2`）全量 12 个测试文件（含 `test:task` 新增 `tests/loop-guard.test.mjs`、`tests/prune-runtime.test.mjs` 与 `tests/dsh-service.test.mjs`）**334 通过、1 项非 Linux 平台跳过、0 失败**，其中专项 4 文件 **158/158 全部通过**（含跨进程检查点暂停/恢复与真实 DSH 工具管线循环拒绝）。`package.json` `test:task` 与 `.github/workflows/build-dsh-image.yml` 同步纳入 `tests/loop-guard.test.mjs`，`git diff --check` 干净。
+
 - [ ] 将最小内核与双镜像两个提交整合到 `af380a2`：保留运行时加固与授权能力包，核对 CI 测试清单，完成 Windows 构建、全量回归和独立代码/HLD 评审。原 worktree 的 Git 元数据超出沙箱可写范围，先在项目内隔离副本重放并验证，原分支更新待执行。
 
   2026-12-01 隔离副本验收（Windows / Node 24.18.0）：在 `af380a2` 之上重放原 `599b6aa`、`cae7157`，保留两项逻辑提交。兼容默认文件能力缺少守卫的用例先报告 `false !== true`，统一 `hasFiles` 判定后通过；文件能力包与守卫使用同一判定。保留技能只读根及 8 KiB 二进制保护、宿主诊断、模型参数和请求上限，移除 `officeTools`，将 Office 检查点用例同步为拒绝，并为只读根测试显式授权 `read`。
