@@ -21,6 +21,14 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 当前 ticket
 
+- [x] 剥离 DiOS 私有路径、Token 与默认配置耦合，保留 DiOS 兼容格式。通用 MCP 支持宿主 URL、token 和 headers，旧格式接受安全 Bearer Token；模型刷新桥复用同一校验。Task 协议目录或模型 socket 默认关闭 DiOS 事件，显式开关及旧任务默认值保留。Service 支持部署监听地址、端口和单轮超时，403 文案面向通用宿主。
+
+  2026-12-01 验收：新增 75 个参数化用例，通用 URL、headers、旧格式 JWT、事件默认值、超时和 403 均先见红再通过；Windows 校验覆盖 JWT、UUID、`sk-*`、43 字符及非法凭据，Linux 刷新集成用例已补。`npm run build` 通过；`node --test --test-concurrency=1` 运行 `test:service`、`test:task` 和 `test:task-api` 对应十个测试文件。最终按文件计 159 项：141 通过、18 平台跳过、0 失败。首轮既有取消 SSE 测试因 Windows 工作目录清理 `EBUSY` 失败，修改前 Service 也复现；仅为测试 fixture 增加有界清理重试后，Service 整文件重跑 64 通过、11 跳过，其余九文件 77 通过、7 跳过。
+
+  两个独立 Agent 的代码与 HLD 评审均通过，补强 URL 优先于无效 `grant_id`、token 与自定义 header 合并的实际调用验证，并修正文档示例服务名。指定 Node 24.9.0 启动即返回 `0xC0000142`，验证改用本机可运行的 Node 24.22.3。README 和 Task 协议说明已同步。
+
+- [x] 剥离 DiOS 耦合 Linux 复验：使用本地 `chatecnu/diagent-office-runtime:0.2` 镜像挂载编译后的 `dist/`、`tests/`、`schema/`、`docs/` 运行 9 个核心测试文件（152 项）：**149 通过、1 项非 Linux 专用跳过**；全部 18 项在 Windows 跳过的 Linux 专属用例（含 UID 65534 broker 的 JWT 刷新换取 UUID、Unix Socket、Service Shell/工具流/并发、跨进程检查点与宿主工具恢复）均在 Linux 容器通过。另 2 项未通过属于挂载/镜像差异（未挂 `workspace/` 致 schema 用例缺样例文件；`office-runtime` 已裁剪 SDK 内置 Office 工具，完整 `task` 目标镜像发布时由操作者补跑该条）。
+
 - [x] 修复持久 Task 重建已选技能视图的 EEXIST。只复用私有目录内仍指向原授权位置的链接，拒绝根重定向、未授权条目及错误目标，不删除或覆盖未知数据。代码与 HLD 双审通过；自定义技能六项回归包含真实两个进程恢复已选镜像技能和自定义技能。完整 Task 标准名单 36 项、受影响 Chat 技能两项通过。验证使用现有镜像加编译代码，目标发布仍待验收。
 
 - [x] 为宿主已批准的具名业务工具提供原生 DSH 桥接，使用真实调用标识与取消信号，通过受管模型代理访问宿主。显式部署开关与工具名单生效，不放开普通 MCP 或子 Agent 检查点。SDK 八项回归通过，含真实两个进程恢复已完成宿主调用、外部提交一次、401 不重试和最坏 JSON 转义。代码与 HLD 独立审查通过；宿主修复 schema 冻结和交付前未决调用核对。验证使用现有镜像加编译代码，正式服务、发布和目标部署待验收。宿主范围见 llm-agent 的 `docs/office-capability-parity.md`。

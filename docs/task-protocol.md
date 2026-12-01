@@ -75,11 +75,13 @@ node --test tests/task-protocol-schema.test.mjs
 | `DIAGENT_TASK_CUSTOM_SKILLS` | `true` 时允许 `task.extra_skill_roots` |
 | `DIAGENT_TASK_PAUSE_ON_LIMIT` | `true` 时步数耗尽返回 `paused` |
 | `DIAGENT_TASK_RESUME_SESSION` | 续跑时复用原 DSH 会话 UUID |
-| `DIAGENT_ENABLE_DIOS_EVENTS` | 是否启用 DiOS 事件发布，Task 默认关闭 |
+| `DIAGENT_ENABLE_DIOS_EVENTS` | 显式 `true` / `false` 优先；省略时，设置了 `DIAGENT_TASK_PROTOCOL_DIR` 或 `DIAGENT_TASK_MODEL_SOCKET` 则默认关闭，否则默认开启以兼容旧 DiOS 任务；其他值拒绝 |
 
 `DIAGENT_TASK_MODEL_SOCKET` 与 `DIAGENT_TASK_MODEL_REFRESH_PATH` 至少设置一个，才能启用 `shell`、文件工具、Office 和宿主工具。只有 refresh 时沿用 HTTP 模型桥；只有 socket 时由 DiAgent 父进程以 root 转发到 broker 子进程。
 
 ## 模型入口
+
+模型刷新文件的 `refresh_token` 和 `/grants/refresh` 返回的 `access_token` 使用安全 Bearer Token 字符集：`A-Z a-z 0-9 . _ ~ + / -`，主体长度为 1..2048，末尾可有最多两个 `=`。支持 JWT、UUID、`sk-*` 与原有 43 字符凭据，拒绝空串、空白和控制字符。
 
 受管模型入口对 broker 暴露 OpenAI 兼容 HTTP：
 

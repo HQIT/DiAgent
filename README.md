@@ -25,6 +25,8 @@ DiAgent 在 Docker 容器中运行智能体任务。本分支使用 TypeScript �
 
 使用 Node.js 24.9 或更高版本。执行 `npm run build` 后运行 `npm run service:dsh`，服务在端口 `8000` 提供 `GET /health`，响应为 `{"status":"healthy"}`。执行 `npm run test:service` 验证 HTTP 契约。
 
+`DIAGENT_SERVICE_HOST` 默认 `0.0.0.0`，`DIAGENT_SERVICE_PORT` 默认 `8000`（允许 1..65535 的整数）。`DIAGENT_CHAT_TIMEOUT_MS` 设置单轮 Chat 超时，默认 `290000` 毫秒，允许 1..2147483647 的安全整数；非法超时在创建服务时同步报错，非法端口在入口监听前报错。
+
 `POST /v1/chat/completions` 默认返回 JSON，文本在 `choices[0].message.content` 中。设置 `stream: true` 后，通过 SSE 的 `choices[0].delta.content` 逐段返回文本，成功时发送 `finish_reason: "stop"` 和 `[DONE]`。首段发出后模型出错时，SSE 发送含 `error` 的数据帧并结束，DiOS 沿用其部分文本保存行为。
 
 多轮请求由调用方在 `messages` 中按顺序传入可选的开头系统消息、历史 `user` / `assistant` 文本和本轮 `user` 文本。DiOS 会从数据库组装历史。模型从 `LLM_MODELS_CONFIG_PATH` 指定的 YAML 加载，工作区由 `AGENT_WORKSPACE` 指定。请求可指定模型，也可使用部署配置的默认模型或唯一已配置模型。省略系统消息时使用 `AGENT_SYSTEM_PROMPT`。
@@ -36,6 +38,8 @@ DiOS 启用受管模型时，容器配置改用 `DIAGENT_MODEL_PROXY_URL` 和 `D
 在线请求通过 `tool_selection.tool_ids` 选择 `shell`（Linux 镜像）、`publish_event` 和 `skill`。省略或传空列表时使用纯问答。`shell` 使用 DSH 的工作区写入策略。启用 `shell` 的请求在模型目录、工作区遗留的 `models.yaml`、`LLM_OPENAI_API_KEY` 或 `OPENAI_API_KEY` 内发现模型 API 凭据时会被拒绝。纯问答仍可使用这些部署凭据。`publish_event` 使用部署配置的 `DIOS_API` 和事件专用凭据，并遵循 `DIAGENT_ENABLE_DIOS_EVENTS`。启用 `skill` 时，DSH 从 `SKILLS_DIR` 发现 `DIAGENT_SKILL_NAMES` JSON 数组指定的 Skills。受管模式由 DiOS 注入这两项，并逐目录只读挂载。
 
 DiOS 在受管 Chat 和常驻 A2A 中按 Agent 分配将 `mcp` 放入 `tool_selection.tool_ids`。DiAgent 校验轮次授权后，通过 DiOS 网关装配获准的 Streamable HTTP MCP。网关筛选工具发现与调用，供应商凭据留在 DiOS。Tool selection 为空时保持纯问答。常驻网关按轮次绑定上游会话，到期或结束后撤销授权，并尝试关闭已绑定的上游会话。常驻网关不开放独立的 MCP GET SSE。
+
+其他宿主可在可信模型代理的 `/grants/check` 响应中返回 `mcp_servers: { "ledger": { "url": "https://host/mcp", "token": "optional-token", "headers": { "X-Host": "tenant-a" } } }`，服务名使用 1..32 位字母、数字、下划线或连字符。URL 必须为无用户信息的 HTTP(S) 地址；token 遵循[任务模型凭据规则](docs/task-protocol.md#模型入口)，headers 必须为字符串值的纯对象，header 名非空且无 CR/LF，同时提供 token 和任意大小写的 Authorization header 会被拒绝。通用格式支持任意合法模型代理路径，例如 `/llm/v1`。省略 URL 时继续接受 DiOS 的 `{grant_id, token}`，由模型代理的 `/api/internal/model-proxy/v1` 路径定位 MCP 网关，token 同样接受 JWT 等安全 Bearer Token。
 
 带工具的 SSE 使用 `event: tool_call` 发送工具开始、结束或失败。如果 DiOS 把已发布事件置为待审批，发送 `event: event_approval` 及 `event_id`。启用工具时，模型每步结束后发送该步文本，附带工具调用的步将文本置于 `delta.reasoning_content`。纯问答仍逐段发送。
 
