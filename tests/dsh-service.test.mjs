@@ -1,7 +1,7 @@
 /** 验证 DiOS 用来探测常驻 DiAgent 的 HTTP 契约。 */
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, mkdtempDisposable, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { writeChatProfile } from '../dist/dsh/profile.js';
 import { completeChat } from '../dist/service/chat.js';
 import { createServiceServer } from '../dist/service/server.js';
+import * as serviceServer from '../dist/service/server.js';
 
 test('the default Chat profile gives DSH an explicit empty tool and Skill selection', async () => {
   await mkdir('.cache', { recursive: true });
@@ -44,12 +45,16 @@ test('GET /health reports the service is alive', async () => {
 
 async function withChatFixture(run, {
   beforeFinish, interrupt = false, fixtureTool, env, catalogCredential, legacyCatalog, modelProxy,
-  replyFor = () => 'A2A reply', onModelClose, skills = {}, mcp,
+  replyFor = () => 'A2A reply', onModelClose, onGrantCheck, skills = {}, mcp,
 } = {}) {
   await mkdir('.cache', { recursive: true });
-  await using workspace = await mkdtempDisposable(join(process.cwd(), '.cache', 'diagent-chat-'));
+  const workspacePath = await mkdtemp(join(process.cwd(), '.cache', 'diagent-chat-'));
+  await using workspace = { path: workspacePath, async [Symbol.asyncDispose]() {
+    // Windows 可能短暂保留已取消子进程的工作目录句柄，回收时需等待释放。
+    await rm(workspacePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } };
   const received = [];
-  const modelProxyPath = mcp ? '/api/internal/model-proxy/v1' : '/v1';
+  const modelProxyPath = mcp?.proxyPath ?? (mcp ? '/api/internal/model-proxy/v1' : '/v1');
   const skillsRoot = join(workspace.path, 'skills');
   for (const [name, instructions] of Object.entries(skills)) {
     const path = join(skillsRoot, name);
@@ -58,7 +63,7 @@ async function withChatFixture(run, {
   }
   await using model = createServer(async (request, response) => {
     if (onModelClose) response.once('close', () => onModelClose(response.writableEnded));
-    if (mcp && request.url === '/api/internal/e2ag/mcp/' + mcp.grantId) {
+    if (mcp && request.url === (mcp.path ?? '/api/internal/e2ag/mcp/' + mcp.grantId)) {
       await mcp.handle(request, response);
       return;
     }
@@ -67,9 +72,15 @@ async function withChatFixture(run, {
     const input = JSON.parse(Buffer.concat(chunks).toString());
     if (modelProxy && request.url === modelProxyPath + '/grants/check') {
       assert.deepEqual(input, { agent_id: 'fixture-agent', model: 'fixture-model' });
+      if (onGrantCheck) {
+        await onGrantCheck(request, response);
+        return;
+      }
       if (mcp && request.headers.authorization === 'Bearer fixture-model-grant') {
         response.setHeader('Content-Type', 'application/json');
-        response.end(JSON.stringify({ mcp_servers: { ledger: { grant_id: mcp.grantId, token: mcp.token } } }));
+        const claim = mcp.claim ? mcp.claim('http://127.0.0.1:' + model.address().port)
+          : { grant_id: mcp.grantId, token: mcp.token };
+        response.end(JSON.stringify({ mcp_servers: { ledger: claim } }));
         return;
       }
       response.writeHead(request.headers.authorization === 'Bearer fixture-model-grant' ? 204 : 403).end();
@@ -131,6 +142,45 @@ async function withChatFixture(run, {
     body: JSON.stringify({ model: 'fixture-model', stream, messages, tool_selection: toolSelection }), signal,
   });
   await run(send, received, 'http://127.0.0.1:' + service.address().port, serviceEnv);
+}
+
+test('the configured Chat timeout cancels a pending grant check with HTTP 504', { timeout: 5_000 }, () =>
+  withChatFixture(async (send, received) => {
+    const response = await send([{ role: 'user', content: 'Review' }], false, AbortSignal.timeout(1_500),
+      undefined, 'fixture-model-grant');
+    assert.equal(response.status, 504);
+    assert.deepEqual(await response.json(), { detail: 'Chat execution timed out' });
+    assert.equal(received.length, 0);
+  }, { modelProxy: true, env: { DIAGENT_CHAT_TIMEOUT_MS: '25' },
+    onGrantCheck: async (_request, response) => { await once(response, 'close'); },
+  }));
+
+for (const value of ['', '0', '-1', '1.5', 'NaN', 'Infinity', '2147483648', '9007199254740992', 'abc']) {
+  test('service creation rejects invalid Chat timeout ' + JSON.stringify(value), () => {
+    assert.throws(() => createServiceServer({ DIAGENT_CHAT_TIMEOUT_MS: value }), /DIAGENT_CHAT_TIMEOUT_MS/);
+  });
+}
+
+test('service creation accepts the maximum Chat timeout', () => {
+  const server = createServiceServer({ DIAGENT_CHAT_TIMEOUT_MS: '2147483647' });
+  assert.equal(server.listening, false);
+});
+
+test('the service listens on the legacy address by default', () => {
+  assert.deepEqual(serviceServer.serviceListenAddress({}), { host: '0.0.0.0', port: 8000 });
+});
+
+for (const port of ['1', '8088', '65535']) {
+  test('the service accepts deployment host and port ' + port, () => {
+    assert.deepEqual(serviceServer.serviceListenAddress({ DIAGENT_SERVICE_HOST: '127.0.0.1', DIAGENT_SERVICE_PORT: port }),
+      { host: '127.0.0.1', port: Number(port) });
+  });
+}
+
+for (const port of ['', ' ', '0', '-1', '1.5', '65536', 'NaN', 'Infinity', 'abc', '1e3', '0x50']) {
+  test('the service rejects invalid deployment port ' + JSON.stringify(port), () => {
+    assert.throws(() => serviceServer.serviceListenAddress({ DIAGENT_SERVICE_PORT: port }), /DIAGENT_SERVICE_PORT/);
+  });
 }
 
 test('legacy CloudEvent returns the model response synchronously', { timeout: 45_000 }, () => withChatFixture(async (_send, received, base) => {
@@ -232,15 +282,19 @@ test('legacy routes preserve per-turn authorization and DiOS-owned sessions', { 
     ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
     headers: { 'Content-Type': 'application/json', ...(grant ? { 'X-DiAgent-Model-Grant': grant } : {}) },
   });
-  assert.equal((await request('/v1/sessions')).status, 403);
-  assert.equal((await request('/v1/chat/completions', {
+  const sessions = await request('/v1/sessions');
+  assert.equal(sessions.status, 403);
+  assert.deepEqual(await sessions.json(), { detail: 'Managed model proxy mode requires the host to manage sessions' });
+  const chat = await request('/v1/chat/completions', {
     session_id: 'standalone', messages: [{ role: 'user', content: 'Remember this' }],
-  }, 'fixture-model-grant')).status, 403);
+  }, 'fixture-model-grant');
+  assert.equal(chat.status, 403);
+  assert.deepEqual(await chat.json(), { detail: 'Managed model proxy mode requires the host to manage sessions' });
   assert.equal((await request('/v1/tools?model=fixture-model')).status, 403);
   assert.equal((await request('/v1/tools?model=fixture-model', undefined, 'invalid-grant')).status, 403);
   const tools = await request('/v1/tools?model=fixture-model', undefined, 'fixture-model-grant');
   assert.equal(tools.status, 403);
-  assert.match((await tools.json()).detail, /DiOS MCP catalog/);
+  assert.deepEqual(await tools.json(), { detail: 'Managed model proxy mode requires the host MCP catalog' });
   const event = { id: 'event-1', source: 'fixture/notes', type: 'notes.ready' };
   assert.equal((await request('/v1/events?model=fixture-model', event)).status, 400);
   assert.equal(received.length, 0);
@@ -328,12 +382,15 @@ test('DiOS Chat enforces the configured reasoning step and tool budgets', linuxS
   assert.match(results[1].content, /max_tool_rounds/);
 }, { modelProxy: true, fixtureTool: { name: 'shell', arguments: { command: 'printf reasoning-budget-output' }, rounds: 2 } }));
 
-test('managed Chat exposes only MCP tools the DiOS gateway grants', { timeout: 45_000 }, async () => {
+async function checkManagedMcp(options = {}) {
   const grantId = '1'.repeat(32);
   const token = 'a'.repeat(43);
   const methods = [];
-  const mcp = { grantId, token, async handle(request, response) {
-    if (request.headers.authorization !== 'Bearer ' + token) return response.writeHead(401).end();
+  const mcp = { grantId, token, ...options, async handle(request, response) {
+    if (request.headers.authorization !== (options.authorization ?? 'Bearer ' + (options.token ?? token))) {
+      return response.writeHead(401).end();
+    }
+    if (options.hostHeader && request.headers['x-host'] !== options.hostHeader) return response.writeHead(401).end();
     if (request.method !== 'POST') return response.writeHead(405).end();
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -365,7 +422,47 @@ test('managed Chat exposes only MCP tools the DiOS gateway grants', { timeout: 4
     assert.equal(received.at(-1).tools?.length ?? 0, 0);
     assert.equal(methods.length, afterLookup);
   }, { modelProxy: true, mcp, fixtureTool: { name: 'mcp__ledger__lookup', arguments: {} } });
-});
+}
+
+test('managed Chat exposes only MCP tools the DiOS gateway grants', { timeout: 45_000 }, () => checkManagedMcp());
+
+test('managed Chat accepts a JWT in the legacy DiOS MCP grant', { timeout: 45_000 }, () =>
+  checkManagedMcp({ token: 'eyJhbGci.test.signature' }));
+
+test('managed Chat calls a generic MCP URL with a Bearer token from a non-DiOS model path', { timeout: 45_000 }, () =>
+  checkManagedMcp({ proxyPath: '/llm/v1', path: '/host/mcp', token: 'eyJhbGci.test.signature', hostHeader: 'fixture-tenant',
+    claim: base => ({ url: base + '/host/mcp', token: 'eyJhbGci.test.signature',
+      grant_id: 'ignored-for-generic-url', headers: { 'X-Host': 'fixture-tenant' } }),
+  }));
+
+test('managed Chat calls a generic MCP URL with host-provided headers', { timeout: 45_000 }, () =>
+  checkManagedMcp({ proxyPath: '/llm/v1', path: '/host/mcp', authorization: 'Bearer host-header',
+    claim: base => ({ url: base + '/host/mcp', headers: { authorization: 'Bearer host-header' } }),
+  }));
+
+for (const [label, claim] of [
+  ['relative URL', { url: '/mcp' }],
+  ['non-string URL', { url: 123 }],
+  ['non-HTTP URL', { url: 'file:///host/mcp' }],
+  ['URL username', { url: 'http://user@host.test/mcp' }],
+  ['URL password', { url: 'https://:password@host.test/mcp' }],
+  ['empty token', { url: 'http://host.test/mcp', token: '' }],
+  ['unsafe token', { url: 'http://host.test/mcp', token: 'unsafe token' }],
+  ['null headers', { url: 'http://host.test/mcp', headers: null }],
+  ['array headers', { url: 'http://host.test/mcp', headers: [] }],
+  ['string headers', { url: 'http://host.test/mcp', headers: 'header' }],
+  ['non-string header value', { url: 'http://host.test/mcp', headers: { 'X-Host': 1 } }],
+  ['empty header name', { url: 'http://host.test/mcp', headers: { '': 'value' } }],
+  ['CR header name', { url: 'http://host.test/mcp', headers: { 'X-Host\r': 'value' } }],
+  ['LF header name', { url: 'http://host.test/mcp', headers: { 'X-Host\n': 'value' } }],
+  ['duplicate Authorization', { url: 'http://host.test/mcp', token: 'host-token', headers: { aUtHoRiZaTiOn: 'other' } }],
+]) {
+  test('managed Chat rejects a generic grant with ' + label, () => withChatFixture(async (_send, received, _base, env) => {
+    await assert.rejects(completeChat({ model: 'fixture-model', messages: [{ role: 'user', content: 'Review' }] },
+      env, AbortSignal.timeout(3_000), { token: 'fixture-model-grant' }), { message: 'Invalid managed MCP grant' });
+    assert.equal(received.length, 0);
+  }, { modelProxy: true, mcp: { proxyPath: '/llm/v1', claim: () => claim } }));
+}
 
 test('Chat loads only the configured Skill through the native DSH skill tool', { timeout: 45_000 }, () => withChatFixture(async (send, received) => {
   const response = await send([{ role: 'user', content: 'Load the review skill' }], false, undefined, { tool_ids: ['skill'] });

@@ -21,6 +21,31 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 当前 ticket
 
+- [x] 剥离 DiOS 私有路径、Token 与默认配置耦合，保留 DiOS 兼容格式。通用 MCP 支持宿主 URL、token 和 headers，旧格式接受安全 Bearer Token；模型刷新桥复用同一校验。Task 协议目录或模型 socket 默认关闭 DiOS 事件，显式开关及旧任务默认值保留。Service 支持部署监听地址、端口和单轮超时，403 文案面向通用宿主。
+
+  2026-12-01 验收：新增 75 个参数化用例，通用 URL、headers、旧格式 JWT、事件默认值、超时和 403 均先见红再通过；Windows 校验覆盖 JWT、UUID、`sk-*`、43 字符及非法凭据，Linux 刷新集成用例已补。`npm run build` 通过；`node --test --test-concurrency=1` 运行 `test:service`、`test:task` 和 `test:task-api` 对应十个测试文件。最终按文件计 159 项：141 通过、18 平台跳过、0 失败。首轮既有取消 SSE 测试因 Windows 工作目录清理 `EBUSY` 失败，修改前 Service 也复现；仅为测试 fixture 增加有界清理重试后，Service 整文件重跑 64 通过、11 跳过，其余九文件 77 通过、7 跳过。
+
+  两个独立 Agent 的代码与 HLD 评审均通过，补强 URL 优先于无效 `grant_id`、token 与自定义 header 合并的实际调用验证，并修正文档示例服务名。指定 Node 24.9.0 启动即返回 `0xC0000142`，验证改用本机可运行的 Node 24.22.3。README 和 Task 协议说明已同步。
+
+- [x] 剥离 DiOS 耦合 Linux 复验：使用本地 `chatecnu/diagent-office-runtime:0.2` 镜像挂载编译后的 `dist/`、`tests/`、`schema/`、`docs/` 运行 9 个核心测试文件（152 项）：**149 通过、1 项非 Linux 专用跳过**；全部 18 项在 Windows 跳过的 Linux 专属用例（含 UID 65534 broker 的 JWT 刷新换取 UUID、Unix Socket、Service Shell/工具流/并发、跨进程检查点与宿主工具恢复）均在 Linux 容器通过。另 2 项未通过属于挂载/镜像差异（未挂 `workspace/` 致 schema 用例缺样例文件；`office-runtime` 已裁剪 SDK 内置 Office 工具，完整 `task` 目标镜像发布时由操作者补跑该条）。
+
+- [x] 修复持久 Task 重建已选技能视图的 EEXIST。只复用私有目录内仍指向原授权位置的链接，拒绝根重定向、未授权条目及错误目标，不删除或覆盖未知数据。代码与 HLD 双审通过；自定义技能六项回归包含真实两个进程恢复已选镜像技能和自定义技能。完整 Task 标准名单 36 项、受影响 Chat 技能两项通过。验证使用现有镜像加编译代码，目标发布仍待验收。
+
+- [x] 为宿主已批准的具名业务工具提供原生 DSH 桥接，使用真实调用标识与取消信号，通过受管模型代理访问宿主。显式部署开关与工具名单生效，不放开普通 MCP 或子 Agent 检查点。SDK 八项回归通过，含真实两个进程恢复已完成宿主调用、外部提交一次、401 不重试和最坏 JSON 转义。代码与 HLD 独立审查通过；宿主修复 schema 冻结和交付前未决调用核对。验证使用现有镜像加编译代码，正式服务、发布和目标部署待验收。宿主范围见 llm-agent 的 `docs/office-capability-parity.md`。
+- [x] 为宿主固化的只读自定义技能包增加受管额外技能根，与已选镜像技能共同发现。配置须有部署开关、显式 skill 授权，禁止与具名子 Agent 共享。SDK 三项回归通过，含真实 DSH 读取授权技能；代码与 HLD 双审通过。宿主修复 profile 白名单、frontmatter 同名及 kebab-case、内置名字冲突、安全执行位与恢复冻结；Linux 14 项快照回归及真实 Docker 只读挂载通过。现有镜像加编译代码运行完整 Task 标准名单 33 项通过；尚未发布镜像或验证目标服务。
+- [ ] 操作者将 `tests/task-host-tools.test.mjs` 和 `tests/task-custom-skills.test.mjs` 加入镜像 CI 的显式测试名单，发布包含新协议的镜像并登记宿主工具及自定义技能能力标签；标准 `test:task` 已包含这两个文件。
+
+- [x] 为一次性任务的工具开始与结束事件保留有限长、白名单字符的调用标识，保留版本和既有字段，不写入原始工具参数。现有 runtime 镜像内的 DSH 0.2.2-rc.3 加本地编译代码挂载验证三个协议用例通过，含乱序完成、标识过滤和真实跨进程暂停恢复。代码与 HLD 独立评审通过，已修复干净目录初始化和标准测试入口遗漏；代码 reviewer 在全新 cwd 独立复验两个工具用例通过。一次 HLD 复验在 DSH 初始化阶段 10 秒超时，重跑三项通过。尚未发布新镜像或验证目标部署。
+- [ ] 操作者将新增 `tests/task-tool-events.test.mjs` 同步到镜像 CI 的显式测试名单，并发布包含该协议的新镜像。`npm run test:task` 已纳入新测试，现有镜像依赖加编译代码挂载运行完整名单 22 项通过；宿主对旧无标识协议只兼容串行，并行明确拒绝。
+
+- [x] 保留任务模型配置声明的图片输入能力。Linux Node 24 的 20 项一次性任务回归通过，覆盖图片声明、文本默认行为，以及托管模型桥对超过 1 MiB 的图文请求的转发。代码与设计评审确认配置解析和 DSH profile 共用现有链路，网关与任务代理的图文请求上限均为 32 MiB。已验证 DiOS 中的 `deepseek-flash` 接收普通文本和图片，Office A/B 使用包含此改动的本地镜像。
+
+- [x] 用同一条多文档任务对照原版 Office runner 和启用图片的 DiAgent。修复托管模型桥的 413 后，DiAgent 在本地经 `deepseek-flash` 完成 PPT、Word 和 Excel 的交付，确认图文请求与归档可读。原版对照达到 35 分钟测试时限，只留下 PPT 和 Word 草稿。
+
+- [x] 一次性任务支持可选事件、结构化终态和持久检查点。代码和设计评审验证请求前暂停、工具输出保留、授权重发、结果大小和 Unicode 边界。Linux 用固定版 DSH 和模拟模型在另一进程恢复会话，已写文件只产生一次副作用。任务和常驻服务等离线回归 55 项通过，另有一项非 Linux 平台用例在 Linux 跳过。目标部署待验证。
+
+- [x] 一次性 CLI 任务支持显式 `office` 授权。代码和设计评审确认复用受管模型代理和工作区路径校验，保留具名子 Agent 隔离。锁定版 DSH Linux 回归验证 Office 与自定义 Skill 共存、工具按需激活、拒绝工作区外文件。独立 HTTP 控制器提前拒绝无法注入受管模型授权的 Office profile。隔离容器内使用模拟模型完成 DOCX/PPTX 新建、修改和 PDF 转换。目标部署联调待验证。
+
 - [x] 恢复一次性任务默认配置的 DSH Office Skills 和工具，保留显式工具名单与具名子 Agent 的授权。Linux 回归 20 项通过。锁定版 DSH 使用模拟模型加载 Office Skill，生成 Word 和 PPT 并通过 `office_convert` 转为 PDF。镜像内置字体可直接渲染中文 PPT。代码和设计评审确认模型回看预览图还需声明图片输入能力。
 - [x] 常驻 Chat 接收 DiOS 下发的推理预算。DSH 在生成请求前拦截超额步骤，工具轮次复用已有插件。隔离 Docker 验证 SSE 阻塞时一步预算只发出一次生成请求。常驻回归 30 项通过、1 项按平台跳过，任务和独立 API 17 项通过。代码与设计评审已核对两种入口和预算边界。
 - [x] 常驻 DSH 服务接回独立部署的旧工具目录、同步 CloudEvent、`session_id` 与会话管理。Linux Docker 常驻回归 27 项通过、1 项按平台跳过。代码和设计评审确认目录与旧工具选择共用发现规则，受管模式通过 DiOS 查询工具与管理会话，事件仍校验模型授权。

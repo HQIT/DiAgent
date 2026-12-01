@@ -1,15 +1,72 @@
 /** 通过真实 DSH 子进程验证一次性任务，模型和 MCP 服务使用本机模拟端点。 */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtempDisposable, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { writeTaskProfile } from '../dist/dsh/profile.js';
+import { modelProfileRow, writeTaskProfile } from '../dist/dsh/profile.js';
+import { loadTaskConfig, parseModelConfig } from '../dist/task/config.js';
+import { openTaskModelBridge } from '../dist/task/model-bridge.js';
+import * as modelBridge from '../dist/task/model-bridge.js';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
+
+for (const token of ['eyJhbGci.test.signature', '14e4eebd-2ba9-498b-9073-035b7831a825',
+  'sk-host-key', 'a'.repeat(43), 'a'.repeat(2048), 'base64+/==', 'safe._~+/-']) {
+  test('model bridge accepts the safe Bearer token ' + token.slice(0, 48), () => {
+    assert.equal(modelBridge.isSafeBearerToken(token), true);
+  });
+}
+
+for (const [label, token] of Object.entries({ empty: '', whitespace: 'a b', newline: 'a\nb',
+  carriageReturn: 'a\rb', trailingNewline: 'safe\n', trailingCarriageReturn: 'safe\r',
+  tab: 'a\tb', control: 'a\0b', long: 'a'.repeat(2049),
+  paddingOnly: '=', innerPadding: 'a=b', excessPadding: 'a===', nonString: 123, absent: undefined })) {
+  test('model bridge rejects the unsafe Bearer token ' + label, () => {
+    assert.equal(modelBridge.isSafeBearerToken(token), false);
+  });
+}
+
+test('the managed model bridge refreshes a JWT credential to a UUID access token', {
+  skip: process.platform !== 'linux' || process.getuid?.() !== 0,
+}, async () => {
+  const refreshToken = 'eyJhbGci.test.signature';
+  const replacement = '14e4eebd-2ba9-498b-9073-035b7831a825';
+  const requests = [];
+  await using upstream = createServer((request, response) => {
+    request.resume();
+    requests.push([request.url, request.headers.authorization]);
+    if (request.url === '/v1/grants/refresh') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ access_token: replacement }));
+      return;
+    }
+    response.writeHead(request.headers.authorization === 'Bearer ' + replacement ? 200 : 401).end('refreshed');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  await mkdir(join(project, '.cache'), { recursive: true });
+  await using area = await mkdtempDisposable(join(project, '.cache', 'diagent-refresh-'));
+  const credential = join(area.path, 'refresh.json');
+  await writeFile(credential, JSON.stringify({ refresh_token: refreshToken }));
+  await using bridge = await openTaskModelBridge({ name: 'fixture',
+    baseURL: 'http://127.0.0.1:' + upstream.address().port + '/v1', apiKey: 'expired-token',
+  }, credential, AbortSignal.timeout(15_000));
+  const response = await fetch(bridge.model.baseURL + '/chat/completions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + bridge.model.apiKey }, body: '{}',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'refreshed');
+  assert.deepEqual(requests, [
+    ['/v1/chat/completions', 'Bearer expired-token'],
+    ['/v1/grants/refresh', 'Bearer ' + refreshToken],
+    ['/v1/chat/completions', 'Bearer ' + replacement],
+  ]);
+});
 
 async function officeProfileRows({ toolIds, subagents = [] } = {}) {
   const cacheDir = join(project, '.cache');
@@ -31,6 +88,97 @@ test('the default task profile keeps the SDK Office tools and skills available',
   assert.ok(!disabled.includes('tool-office'), 'The default task must expose the Office tools after skill activation');
 });
 
+test('a declared image input reaches the DSH model profile', () => {
+  const model = parseModelConfig({ fixture: {
+    provider: 'openai', model: 'fixture-model', base_url: 'http://model.test/v1',
+    input_modalities: ['text', 'image'],
+  } }, 'fixture');
+  const row = modelProfileRow(model);
+  assert.deepEqual(row.config.providers['diagent-model'].models[0].input, ['text', 'image']);
+});
+
+test('the managed model bridge forwards a large image request only for an image route', {
+  skip: process.platform !== 'linux' || process.getuid?.() !== 0,
+}, async () => {
+  await using upstream = createServer((request, response) => {
+    request.resume();
+    request.once('end', () => response.writeHead(200).end('ok'));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const cacheDir = join(project, '.cache');
+  await mkdir(cacheDir, { recursive: true });
+  await using area = await mkdtempDisposable(join(cacheDir, 'diagent-image-bridge-'));
+  const body = JSON.stringify({ messages: [{ role: 'user', content: [{
+    type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'A'.repeat(1024 * 1024) },
+  }] }] });
+  const statuses = [];
+  for (const inputModalities of [['text'], ['text', 'image']]) {
+    const refresh = join(area.path, 'refresh.json');
+    await writeFile(refresh, JSON.stringify({ refresh_token: 'a'.repeat(43) }));
+    const signal = AbortSignal.timeout(15_000);
+    await using bridge = await openTaskModelBridge({
+      name: 'fixture-model', baseURL: `http://127.0.0.1:${upstream.address().port}/v1`,
+      apiKey: 'fixture', inputModalities,
+    }, refresh, signal);
+    const result = await fetch(bridge.model.baseURL + '/chat/completions', {
+      method: 'POST', headers: { Authorization: `Bearer ${bridge.model.apiKey}` }, body, signal,
+    });
+    statuses.push(result.status);
+    await result.body?.cancel();
+  }
+  assert.deepEqual(statuses, [413, 200]);
+});
+
+test('a managed model socket forwards inference and host tools without a refresh file', {
+  skip: process.platform !== 'linux' || process.getuid?.() !== 0,
+}, async () => {
+  await using area = await mkdtempDisposable('/tmp/diagent-uds-');
+  const socketPath = join(area.path, 'model.sock');
+  const requests = [];
+  const upstream = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push({
+      path: request.url,
+      authorization: request.headers.authorization,
+      body: JSON.parse(Buffer.concat(chunks).toString()),
+    });
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(request.url === '/tools/call'
+      ? JSON.stringify({ result: 'host-ok' })
+      : JSON.stringify({ choices: [] }));
+  });
+  upstream.listen(socketPath);
+  await once(upstream, 'listening');
+  try {
+    const signal = AbortSignal.timeout(15_000);
+    await using bridge = await openTaskModelBridge({
+      name: 'fixture-model', baseURL: 'http://127.0.0.1/v1', apiKey: 'fixture',
+    }, { socketPath }, signal, true);
+    const headers = { Authorization: `Bearer ${bridge.model.apiKey}`, 'Content-Type': 'application/json' };
+
+    const inference = await fetch(bridge.model.baseURL + '/chat/completions', {
+      method: 'POST', headers, body: JSON.stringify({ model: 'fixture-model', stream: true, messages: [] }), signal,
+    });
+    assert.equal(inference.status, 200);
+    await inference.body?.cancel();
+
+    const hostCall = { call_id: 'socket-call', tool: 'image_generator', arguments: { prompt: 'school' } };
+    const tool = await fetch(new URL('/tools/call', bridge.model.baseURL), {
+      method: 'POST', headers, body: JSON.stringify(hostCall), signal,
+    });
+    assert.equal(tool.status, 200);
+    assert.deepEqual(await tool.json(), { result: 'host-ok' });
+
+    assert.deepEqual(requests.map(request => request.path), ['/v1/chat/completions', '/tools/call']);
+    assert.deepEqual(requests.map(request => request.authorization), ['Bearer fixture', 'Bearer fixture']);
+    assert.deepEqual(requests[1].body, hostCall);
+  } finally {
+    await new Promise(resolve => upstream.close(resolve));
+  }
+});
+
 test('an explicit task tool selection keeps the bundled Office skills and tools closed', async () => {
   const rows = await officeProfileRows({ toolIds: ['skill'] });
   const disabled = rows.filter(row => row.disabled).map(row => row.id);
@@ -43,6 +191,89 @@ test('a task with named subagents does not register globally visible Office skil
     name: 'reviewer', description: 'Review a draft', prompt: 'Review the draft', toolIds: [], skillNames: [],
   }] });
   assert.equal(rows.find(row => row.id === 'skill-office').disabled, true);
+});
+
+async function officeTaskConfig({ subagents, managed = true, socket = '', env = {}, toolIds = ['office'] } = {}) {
+  const cacheDir = join(project, '.cache');
+  await mkdir(cacheDir, { recursive: true });
+  await using workspace = await mkdtempDisposable(join(cacheDir, 'diagent-office-config-'));
+  const path = join(workspace.path, 'task.json');
+  await writeFile(path, JSON.stringify({
+    models: { default_model: 'fixture', models: { fixture: {
+      provider: 'openai', model: 'fixture-model', base_url: 'http://model.test/v1',
+    } } },
+    task: { task: 'Edit the attached deck', workspace: workspace.path, subagents,
+      tool_selection: toolIds === null ? undefined : { tool_ids: toolIds } },
+  }));
+  return await loadTaskConfig({
+    TASK_CONFIG: path, DIAGENT_TASK_MODEL_REFRESH_PATH: managed ? join(workspace.path, 'refresh.json') : '',
+    DIAGENT_TASK_MODEL_SOCKET: socket,
+    ...env,
+  });
+}
+
+test('a task protocol directory disables DiOS event publishing by default', async () => {
+  const config = await officeTaskConfig({ toolIds: null,
+    env: { DIAGENT_TASK_PROTOCOL_DIR: join(project, '.cache', 'protocol') } });
+  assert.equal(config.isDiosEventPublishingEnabled, false);
+});
+
+test('a task model socket disables DiOS event publishing by default', async () => {
+  const config = await officeTaskConfig({ toolIds: null, socket: join(project, '.cache', 'model.sock') });
+  assert.equal(config.isDiosEventPublishingEnabled, false);
+});
+
+test('a legacy task keeps DiOS event publishing enabled by default', async () => {
+  const config = await officeTaskConfig({ toolIds: null });
+  assert.equal(config.isDiosEventPublishingEnabled, true);
+});
+
+for (const [label, env, enabled] of [
+  ['explicit true with protocol', { DIAGENT_TASK_PROTOCOL_DIR: 'control', DIAGENT_ENABLE_DIOS_EVENTS: 'true' }, true],
+  ['explicit true with socket', { DIAGENT_TASK_MODEL_SOCKET: join(project, '.cache', 'model.sock'), DIAGENT_ENABLE_DIOS_EVENTS: 'true' }, true],
+  ['explicit false for legacy', { DIAGENT_ENABLE_DIOS_EVENTS: 'false' }, false],
+]) {
+  test('task DiOS event publishing respects ' + label, async () => {
+    const config = await officeTaskConfig({ toolIds: null, env });
+    assert.equal(config.isDiosEventPublishingEnabled, enabled);
+  });
+}
+
+for (const value of ['', 'TRUE', 'flase']) {
+  test('task DiOS event publishing rejects the setting ' + JSON.stringify(value), async () => {
+    await assert.rejects(officeTaskConfig({ toolIds: null, env: { DIAGENT_ENABLE_DIOS_EVENTS: value } }),
+      { message: 'DIAGENT_ENABLE_DIOS_EVENTS must be true or false' });
+  });
+}
+
+test('the explicit Office grant loads bundled tools without loading custom Skills', async () => {
+  const config = await officeTaskConfig();
+  const rows = await officeProfileRows({ toolIds: config.toolIds });
+  const disabled = rows.filter(row => row.disabled).map(row => row.id);
+  assert.equal(disabled.includes('skill-office'), false);
+  assert.equal(disabled.includes('tool-office'), false);
+  assert.deepEqual(rows.find(row => row.id === 'skill-filesystem').config.customSkillDirs, []);
+  const selection = rows.at(-1).insert.find(row => row.id === 'diagent-tool-selection');
+  assert.deepEqual(selection.config.toolIds, ['skill', 'office_convert', 'office_render', 'office_recalculate']);
+});
+
+test('the explicit Office grant requires the managed task model bridge', async () => {
+  await assert.rejects(officeTaskConfig({ managed: false }), /Office tools require the managed task model bridge/);
+});
+
+test('a managed model socket enables Office tools without a refresh file', async () => {
+  const config = await officeTaskConfig({ managed: false, socket: join(project, '.cache', 'fixture-model.sock') });
+
+  assert.equal(config.managedModelSocket, join(project, '.cache', 'fixture-model.sock'));
+  assert.equal(config.managedModelRefresh, undefined);
+  assert.deepEqual(config.toolIds, ['office']);
+});
+
+test('the explicit Office grant rejects roles that would share the bundled Skill provider', async () => {
+  await assert.rejects(officeTaskConfig({ subagents: [{
+    name: 'reviewer', description: 'Review a draft', prompt: 'Review the draft',
+    tool_selection: { tool_ids: [] },
+  }] }), /Office tools cannot be enabled with named subagents/);
 });
 
 function namedReviewReply(messages) {
@@ -89,6 +320,15 @@ function namedMcpReply(messages) {
     : [[`delegate_${next}`, { name: next, description: 'Read the assigned source', prompt: 'Read your source.' }]];
 }
 
+function officeReply(toolResults, outsideDocument) {
+  if (toolResults.length === 0) return [['skill', { name: 'office-pptx' }]];
+  if (toolResults.length === 1) return [
+    ['skill', { name: 'smoke-skill' }],
+    ['office_convert', { input: outsideDocument, format: 'pdf' }],
+  ];
+  return toolResults.map(message => message.content).join('\n');
+}
+
 test('DSH task preserves the input, MCP and result contract with DiOS events disabled', { timeout: 120_000 }, async () => {
   const cacheDir = join(project, '.cache');
   await mkdir(cacheDir, { recursive: true });
@@ -97,6 +337,8 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
   const workspace = scratch.path;
   const outsideRead = join(outside.path, 'outside.txt');
   await writeFile(outsideRead, 'fixture outside the workspace');
+  const outsideDocument = join(outside.path, 'outside.docx');
+  await writeFile(outsideDocument, 'fixture document outside the workspace');
   const skillDirectory = join(workspace, 'skills', 'smoke-skill');
   await mkdir(skillDirectory, { recursive: true });
   await writeFile(join(skillDirectory, 'SKILL.md'),
@@ -178,6 +420,7 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
     const isSelectionTask = body.messages.some(message => message.role === 'user' && message.content === 'selected-mcp');
     const isTextTask = body.messages.some(message => message.role === 'user' && message.content === 'selected-task-tools');
     const isManagedToolTask = body.messages.some(message => message.role === 'user' && message.content === 'managed-tools');
+    const isOfficeTask = body.messages.some(message => message.role === 'user' && message.content === 'managed-office');
     const isNamedReview = body.messages.some(message => message.content?.includes('Reviewer fixture persona')
       || message.content === 'named-review');
     const isNamedMcp = body.messages.some(message => message.content?.includes('MCP child ')
@@ -189,8 +432,9 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
     const hasToolResult = toolResults.length > 0;
     const toolCall = { index: 0, id: 'call-smoke', type: 'function',
       function: { name: 'mcp__smoke__lookup', arguments: '{}' } };
-    const reviewReply = isNamedReview ? namedReviewReply(body.messages) : isNamedMcp ? namedMcpReply(body.messages) : undefined;
-    const needsTool = isNamedReview || isNamedMcp ? Array.isArray(reviewReply)
+    const fixtureReply = isNamedReview ? namedReviewReply(body.messages) : isNamedMcp ? namedMcpReply(body.messages)
+      : isOfficeTask ? officeReply(toolResults, outsideDocument) : undefined;
+    const needsTool = isNamedReview || isNamedMcp || isOfficeTask ? Array.isArray(fixtureReply)
       : !isTextTask && (isBudgetTask ? toolResults.length < 3 : !hasToolResult);
     const toolCalls = isManagedToolTask ? [
       ['shell', { command: 'test -z "$DIAGENT_TASK_MODEL_REFRESH_PATH" && test ! -e refresh-private.json && printf shell-ok' }],
@@ -223,12 +467,12 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
       : isSelectionTask ? [toolCall, { index: 1, id: 'call-unselected', type: 'function',
         function: { name: 'mcp__smoke__unselected', arguments: '{}' } }]
       : [{ ...toolCall, id: isBudgetTask ? 'call-smoke-next-round' : toolCall.id }];
-    const reviewCalls = Array.isArray(reviewReply) ? reviewReply.map(([name, args], index) => ({
+    const fixtureCalls = Array.isArray(fixtureReply) ? fixtureReply.map(([name, args], index) => ({
       index, id: `call-role-${body.messages.length}-${index}`, type: 'function',
       function: { name, arguments: JSON.stringify(args) },
     })) : undefined;
-    const delta = needsTool ? { tool_calls: reviewCalls ?? toolCalls } : {
-      content: reviewReply ?? (isBudgetTask || isShellTask || isManagedToolTask
+    const delta = needsTool ? { tool_calls: fixtureCalls ?? toolCalls } : {
+      content: fixtureReply ?? (isBudgetTask || isShellTask || isManagedToolTask
         ? toolResults.map(message => message.content).join('\n') : 'pilot-ok'),
     };
     const base = { id: 'chatcmpl-smoke', object: 'chat.completion.chunk', created: 1, model: 'smoke-model' };
@@ -310,6 +554,20 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
       assert.doesNotMatch(tools.result, /fixture outside the workspace/);
       assert.equal(await readFile(join(workspace, 'managed-result.txt'), 'utf8'), 'authorized write');
       await assert.rejects(stat(join(outside.path, 'rejected.txt')), { code: 'ENOENT' });
+
+      await writeFile(refreshFile, JSON.stringify({ refresh_token: 'r'.repeat(43) }), { mode: 0o400 });
+      const officeRequest = modelRequests.length;
+      const office = await run('managed-office', 'office', '', { tool_selection: { tool_ids: ['office', 'skill', 'shell'] } },
+        { DIAGENT_TASK_MODEL_REFRESH_PATH: refreshFile });
+      assert.equal(office.code, 0, office.output);
+      const officeToolNames = request => request.tools.map(tool => tool.function.name).sort();
+      assert.deepEqual(officeToolNames(modelRequests[officeRequest]), ['shell', 'skill']);
+      assert.deepEqual(officeToolNames(modelRequests[officeRequest + 1]),
+        ['office_convert', 'office_recalculate', 'office_render', 'shell', 'skill']);
+      assert.match(office.result, /python-pptx/);
+      assert.match(office.result, /Test instructions/);
+      assert.match(office.result, /Task file tools only operate inside the workspace/);
+
       const reviewer = {
         name: 'reviewer', description: 'Review the submitted artifact',
         prompt: 'Reviewer fixture persona', tool_selection: { tool_ids: ['read'] },

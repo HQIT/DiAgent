@@ -1,5 +1,5 @@
 /** 为 Task 和 Chat 生成私有的 DSH profile，按入口保留既有能力规则。 */
-import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isStreamableHttpTransport, TaskConfigError, taskFileTools, type TaskConfig } from '../task/config.js';
@@ -12,7 +12,8 @@ const taskDisabled = [
   'tool-web', 'tool-plugin-manager', 'tool-schedule', 'tool-ask-user', 'tool-goal',
   'agent-instructions',
 ];
-const taskOffice = ['tool-office', 'skill-office'];
+const officePlugins = ['tool-office', 'skill-office'];
+const officeOperationTools = ['office_convert', 'office_render', 'office_recalculate'];
 const taskSubagentDisabled = ['tool-subagent', 'tool-subagent-fork', 'tool-agent-team'];
 
 interface ProfileSettings {
@@ -63,7 +64,7 @@ async function writeProfile(
     ] : []),
   ];
   const disabled = (entry === 'task'
-    ? [...sharedDisabled, ...taskDisabled, ...(settings.hasOffice ? [] : taskOffice),
+    ? [...sharedDisabled, ...taskDisabled, ...(settings.hasOffice ? [] : officePlugins),
       ...(settings.hasNamedSubagents ? taskSubagentDisabled : []),
       ...(settings.hasSubagentMcp ? ['mcp-resources'] : [])]
     : sharedDisabled)
@@ -82,7 +83,10 @@ export function modelProfileRow(model: TaskConfig['model']): object {
     api: 'openai-completions',
     baseURL: model.baseURL,
     compat: { supportsDeveloperRole: false, maxTokensField: 'max_tokens' },
-    models: [{ id: model.name, contextWindow: model.contextWindow }],
+    models: [{
+      id: model.name, contextWindow: model.contextWindow,
+      ...(model.inputModalities ? { input: model.inputModalities } : {}),
+    }],
   } } } };
 }
 
@@ -91,8 +95,18 @@ export async function selectedSkillRoots(
   skillsDir: string, skillNames: string[], home: string, viewName = 'selected-skills',
 ): Promise<string[]> {
   if (skillNames.length === 0) return [];
+  if (!viewName || ['.', '..'].includes(viewName) || /[\\/]/.test(viewName)
+      || skillNames.some(name => !name || ['.', '..'].includes(name) || /[\\/:]/.test(name))) {
+    throw new TaskConfigError('Selected skill view requires single directory names');
+  }
   const selectedRoot = join(home, viewName);
-  await mkdir(selectedRoot);
+  await mkdir(selectedRoot, { recursive: true });
+  const root = await lstat(selectedRoot);
+  if (root.isSymbolicLink() || !root.isDirectory()) throw new TaskConfigError('Selected skill view is invalid');
+  const entries = await readdir(selectedRoot, { withFileTypes: true });
+  if (entries.some(entry => !entry.isSymbolicLink() || !skillNames.includes(entry.name))) {
+    throw new TaskConfigError('Selected skill view contains an unexpected entry');
+  }
   for (const name of skillNames) {
     const directory = join(skillsDir, name);
     try {
@@ -100,7 +114,16 @@ export async function selectedSkillRoots(
     } catch {
       throw new TaskConfigError('Selected skill has no readable SKILL.md: ' + name);
     }
-    await symlink(directory, join(selectedRoot, name), process.platform === 'win32' ? 'junction' : 'dir');
+    const target = join(selectedRoot, name);
+    try {
+      await symlink(directory, target, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      // 恢复只复用仍指向原授权目录的链接，不删除或覆盖无法核对的既有文件。
+      if (!(await lstat(target)).isSymbolicLink() || await realpath(target) !== await realpath(directory)) {
+        throw new TaskConfigError('Selected skill view changed during resume');
+      }
+    }
   }
   return [selectedRoot];
 }
@@ -191,23 +214,36 @@ async function namedSubagentProfile(config: TaskConfig, home: string, personaPre
  * @returns 启动 DSH 时加载的补丁路径。
  * @throws TaskConfigError 指定的 Skill 不可用，或 MCP 配置无效。
  */
-export async function writeTaskProfile(config: TaskConfig, home: string, runDirectory: string): Promise<string> {
-  const skillRoots = config.toolIds !== undefined && !config.toolIds.includes('skill') ? []
-    : config.skillNames.length === 0 ? (config.subagents.some(role => role.skillNames.length) ? [] : [config.skillsDir])
+export async function writeTaskProfile(config: TaskConfig, home: string, runDirectory: string, budgetMarker?: string): Promise<string> {
+  const primarySkillRoots = config.toolIds !== undefined && !config.toolIds.includes('skill') ? []
+    : config.skillNames.length === 0 ? (config.subagents.some(role => role.skillNames.length) || config.extraSkillRoots?.length ? [] : [config.skillsDir])
       : await selectedSkillRoots(config.skillsDir, config.skillNames, home);
+  if (config.extraSkillRoots?.length && (!config.toolIds?.includes('skill') || config.subagents.length)) {
+    throw new TaskConfigError('Extra skill roots require an exclusive task skill grant');
+  }
+  const skillRoots = [...primarySkillRoots, ...(config.extraSkillRoots ?? [])];
   const mcpPlugins = await mcpRows(config.mcpConfigPath);
   if (config.toolIds?.includes('mcp') && mcpPlugins.length === 0) {
     throw new TaskConfigError('task.tool_selection mcp requires at least one configured MCP server');
   }
   const plugins: object[] = [...mcpPlugins];
+  if (config.hostTools?.length) plugins.push(localPlugin('host-tools', {
+    url: new URL('/tools/call', config.model.baseURL).href, grant: config.model.apiKey, tools: config.hostTools,
+  }));
   // DSH 在原生 Windows 上提供 PowerShell，Linux 镜像才是本工具的交付环境。
   const hasShell = process.platform === 'linux' && (config.toolIds === undefined || config.toolIds.includes('shell'));
+  const hasExplicitOffice = config.toolIds?.includes('office') === true;
   if (hasShell) plugins.push(localPlugin('legacy-shell', config.toolIds && { bashDelegationOnly: true }));
-  if (config.subagents.some(role => role.toolIds.some(id => taskFileTools.includes(id)))
+  if (hasExplicitOffice || config.subagents.some(role => role.toolIds.some(id => taskFileTools.includes(id)))
       || config.toolIds?.some(id => taskFileTools.includes(id))) {
-    plugins.push(localPlugin('task-file-scope', { workspace: config.workspace }));
+    plugins.push(localPlugin('task-file-scope', {
+      workspace: config.workspace, officeTools: hasExplicitOffice ? officeOperationTools : [],
+    }));
   }
-  plugins.push(localPlugin('model-request', { temperature: config.temperature }));
+  plugins.push(localPlugin('model-request', {
+    temperature: config.temperature,
+    ...(budgetMarker ? { stepLimit: config.stepLimit, budgetMarker } : {}),
+  }));
   let selectedMcpTools: string[] | undefined;
   if (mcpPlugins.length > 0 && config.mcpToolNames.length > 0) {
     const serverNames = mcpPlugins.map(plugin => plugin.config.serverName);
@@ -234,8 +270,9 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
     }));
   }
   if (config.toolIds !== undefined || namedSubagents) {
+    const taskToolIds = config.toolIds?.flatMap(id => id === 'office' ? ['skill', ...officeOperationTools] : [id]);
     plugins.push(localPlugin('tool-selection', {
-      toolIds: config.toolIds && [...config.toolIds, ...(selectedMcpTools ?? []), ...(namedSubagents?.tools ?? [])],
+      toolIds: taskToolIds && [...new Set([...taskToolIds, ...(selectedMcpTools ?? []), ...(namedSubagents?.tools ?? [])])],
       mcpServerNames: selectedMcpTools === undefined ? mcpPlugins.map(plugin => plugin.config.serverName) : [],
       subagentTools: namedSubagents?.toolIdsByPreset,
     }));
@@ -252,7 +289,7 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
   return writeProfile(home, 'task', {
     model: config.model, skillRoots: namedSubagents ? [] : skillRoots, hasShell, hasNamedSubagents: Boolean(namedSubagents),
     // DSH 的 Office Skill 由全局 provider 注册。具名子 Agent 只读取按角色分配的 Skills。
-    hasOffice: config.toolIds === undefined && !namedSubagents,
+    hasOffice: !namedSubagents && (config.toolIds === undefined || hasExplicitOffice),
     // 子角色只订阅 MCP 工具。资源读取工具会绕过全局名单并注册到该会话。
     hasSubagentMcp: config.subagents.some(role => role.toolIds.includes('mcp')),
     personaPrefix: namedSubagents?.personaPrefix ?? personaPrefix,

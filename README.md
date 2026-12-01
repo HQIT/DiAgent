@@ -6,9 +6,26 @@ DiAgent 在 Docker 容器中运行智能体任务。本分支使用 TypeScript �
 
 两张 DSH 镜像的版本发布、部署选择和回滚见 [镜像发布与 Reviewer 验收](docs/2026-11-reviewer-cutover.md)。
 
+## Task 结果协议
+
+调度器可设置 `DIAGENT_TASK_PROTOCOL_DIR`，把一次性任务的运行事件写入 `events.ndjson`，并原子发布 `result.json`。结果含协议版本、终态、步数和可选产物清单。产物路径相对于工作区。协议不影响未设置该环境变量时的原有 CLI 文本输出。字段定义、环境变量和兼容矩阵见 [Task 协议](docs/task-protocol.md) 与 [运行时兼容性说明](docs/2026-11-task-runtime-compatibility.md)。
+
+本地工具任务可以同时设置 `DIAGENT_TASK_PAUSE_ON_LIMIT=true`。达到步数上限时，Task 在下一次模型请求前停止并返回 `paused` 和 `checkpoint_ref`。调度器须保留同一协议目录及任务工作区，并确保两段不会并发执行。批准后使用原镜像和模型，在相同目录下带 `DIAGENT_TASK_RESUME_SESSION` 启动下一段。该机制从已保存的对话和工具结果继续处理，外部进程不属于检查点范围。
+
+受管任务可显式设置 `DIAGENT_TASK_HOST_TOOL_BRIDGE=true`，通过 `task.host_tools` 声明具名业务工具的 `name`、`description` 和原始参数 JSON Schema `parameters`，并在 `task.tool_selection.tool_ids` 中逐项批准。该入口要求受管模型入口（Unix socket 或刷新路径）和回环地址的任务代理。原生插件通过代理的 `POST /tools/call` 转发真实 `call_id`、`tool`、`arguments`，传递取消信号，不自动重试业务调用。模型及外部服务凭据由隔离代理或宿主保管，不写入工具 schema。
+
+开启宿主工具检查点意味着调用调度器负责持久收据和外部副作用核对：同一调用恢复使用原结果，未知完成状态不能自动重提，发布或保存安全暂停前须停止所有未结算调用。SDK 不替宿主完成此事务判断，普通 MCP、事件提交和具名子 Agent 仍不允许使用该检查点路径。
+
+宿主固化的只读技能快照可通过 `task.extra_skill_roots` 增补当前镜像的已选技能根，须同时设置 `DIAGENT_TASK_CUSTOM_SKILLS=true` 并显式批准 `skill`，不能与具名子 Agent 共用。宿主须按 profile 白名单固化包，校验 frontmatter 名称与授权目录一致，使用小写 kebab-case，拒绝与内置技能重名，并在恢复时核对原内容与安全权限。额外根须只读挂载；任务文件不能自行开放新的宿主目录。
+
+恢复已选技能时会核验并复用原私有链接视图。根目录被替换成链接、出现未授权条目或链接真实目标变化时拒绝启动，不删除或覆盖无法核对的文件；宿主仍负责保持检查点原授权和只读快照。
+
+
 ## TypeScript / DSH 常驻服务试点
 
 使用 Node.js 24.9 或更高版本。执行 `npm run build` 后运行 `npm run service:dsh`，服务在端口 `8000` 提供 `GET /health`，响应为 `{"status":"healthy"}`。执行 `npm run test:service` 验证 HTTP 契约。
+
+`DIAGENT_SERVICE_HOST` 默认 `0.0.0.0`，`DIAGENT_SERVICE_PORT` 默认 `8000`（允许 1..65535 的整数）。`DIAGENT_CHAT_TIMEOUT_MS` 设置单轮 Chat 超时，默认 `290000` 毫秒，允许 1..2147483647 的安全整数；非法超时在创建服务时同步报错，非法端口在入口监听前报错。
 
 `POST /v1/chat/completions` 默认返回 JSON，文本在 `choices[0].message.content` 中。设置 `stream: true` 后，通过 SSE 的 `choices[0].delta.content` 逐段返回文本，成功时发送 `finish_reason: "stop"` 和 `[DONE]`。首段发出后模型出错时，SSE 发送含 `error` 的数据帧并结束，DiOS 沿用其部分文本保存行为。
 
@@ -21,6 +38,8 @@ DiOS 启用受管模型时，容器配置改用 `DIAGENT_MODEL_PROXY_URL` 和 `D
 在线请求通过 `tool_selection.tool_ids` 选择 `shell`（Linux 镜像）、`publish_event` 和 `skill`。省略或传空列表时使用纯问答。`shell` 使用 DSH 的工作区写入策略。启用 `shell` 的请求在模型目录、工作区遗留的 `models.yaml`、`LLM_OPENAI_API_KEY` 或 `OPENAI_API_KEY` 内发现模型 API 凭据时会被拒绝。纯问答仍可使用这些部署凭据。`publish_event` 使用部署配置的 `DIOS_API` 和事件专用凭据，并遵循 `DIAGENT_ENABLE_DIOS_EVENTS`。启用 `skill` 时，DSH 从 `SKILLS_DIR` 发现 `DIAGENT_SKILL_NAMES` JSON 数组指定的 Skills。受管模式由 DiOS 注入这两项，并逐目录只读挂载。
 
 DiOS 在受管 Chat 和常驻 A2A 中按 Agent 分配将 `mcp` 放入 `tool_selection.tool_ids`。DiAgent 校验轮次授权后，通过 DiOS 网关装配获准的 Streamable HTTP MCP。网关筛选工具发现与调用，供应商凭据留在 DiOS。Tool selection 为空时保持纯问答。常驻网关按轮次绑定上游会话，到期或结束后撤销授权，并尝试关闭已绑定的上游会话。常驻网关不开放独立的 MCP GET SSE。
+
+其他宿主可在可信模型代理的 `/grants/check` 响应中返回 `mcp_servers: { "ledger": { "url": "https://host/mcp", "token": "optional-token", "headers": { "X-Host": "tenant-a" } } }`，服务名使用 1..32 位字母、数字、下划线或连字符。URL 必须为无用户信息的 HTTP(S) 地址；token 遵循[任务模型凭据规则](docs/task-protocol.md#模型入口)，headers 必须为字符串值的纯对象，header 名非空且无 CR/LF，同时提供 token 和任意大小写的 Authorization header 会被拒绝。通用格式支持任意合法模型代理路径，例如 `/llm/v1`。省略 URL 时继续接受 DiOS 的 `{grant_id, token}`，由模型代理的 `/api/internal/model-proxy/v1` 路径定位 MCP 网关，token 同样接受 JWT 等安全 Bearer Token。
 
 带工具的 SSE 使用 `event: tool_call` 发送工具开始、结束或失败。如果 DiOS 把已发布事件置为待审批，发送 `event: event_approval` 及 `event_id`。启用工具时，模型每步结束后发送该步文本，附带工具调用的步将文本置于 `delta.reasoning_content`。纯问答仍逐段发送。
 
@@ -100,11 +119,15 @@ npm run test:task
 
 `task.tool_selection` 接受形如 `{"tool_ids":["skill","mcp"]}` 的对象，可选择 `skill`、`mcp` 和 `publish_event`。显式 `{"tool_ids":[]}` 关闭主 Agent 的常规工具，任务入口仍保存文本结果和日志。配置具名子 Agent 时，主 Agent 仍可委托给这些子 Agent。省略该字段沿用兼容默认值。选择 `skill` 时填写 `task.skill_names`。选择 `mcp` 时提供 MCP 配置，`task.tools` 若为非空名单会进一步过滤实际工具名。选择 `publish_event` 时需启用部署侧的事件开关。Task 镜像以 `org.hqit.diagent.task-tool-selection=1` 标明支持此契约。
 
-省略 `task.tool_selection` 且未配置具名子 Agent 时，一次性任务可以加载 DSH 自带的 `office`、`office-docx`、`office-pptx` 和 `office-xlsx`。加载 Office Skill 后可调用 DSH 的转换和重算工具。`office_render` 向模型返回页面图片，需要模型路由声明支持图片输入。Linux task 镜像提供中西文字体及 `python-docx`、`python-pptx` 和 `openpyxl` 制作库。显式工具名单和具名子 Agent 继续使用各自获准的 Skills 和工具。Office 文件写入任务工作区，DiOS 当前登记 Markdown 结果。
+省略 `task.tool_selection` 且未配置具名子 Agent 时，一次性任务可以加载 DSH 自带的 Office Skills。受管的一次性任务可在名单中显式选择 `office`，例如 `{"tool_ids":["office","shell"]}`。成功加载内置 `office`、`office-docx`、`office-pptx` 或 `office-xlsx` 后，DSH 会开放 `office_convert`、`office_render` 和 `office_recalculate`。用于渲染、PDF 转换和公式重算的内置操作 Skills 也可加载。`office_render` 向模型返回页面图片，需要模型路由声明支持图片输入。
 
-开启 DiOS 的任务模型代理和刷新后，可显式授予 `shell`、`read`、`write` 和 `edit`。原生文件工具检查任务工作区路径，写入及 Shell 由 DSH 使用工作区写入策略执行。Shell 可读取和修改沙箱允许的文件。刷新凭据由独立 UID 的本地进程读取，引导文件在 DSH 启动前销毁。此模式使用带 `org.hqit.diagent.task-model-refresh=1` 的 Linux 镜像和默认非特权 Docker 配置。
+对支持图片输入的模型，在 `models.models.<模型别名>` 设置 `"input_modalities": ["text", "image"]`。省略该字段时，DSH 按原有规则解析模型输入能力。
 
-`task.subagents` 可配置具名子 Agent。每项填写唯一的 `name`、供主 Agent 选择时参考的 `description`、子 Agent 的 `prompt` 和 `tool_selection.tool_ids`。空工具名单只启用子 Agent 的文本推理。选择 `read`、`write` 或 `edit` 时需开启任务模型代理和刷新。
+显式 Office 授权要求 Linux task 镜像和受管模型入口：`DIAGENT_TASK_MODEL_SOCKET` 指向宿主 Unix socket，或 `DIAGENT_TASK_MODEL_REFRESH_PATH` 指向受管模型授权文件，适用于一次性 CLI 入口。独立任务 HTTP 控制器缺少受管模型代理，提交显式 `office` profile 时会返回配置错误。Office 工具的输入限于任务工作区，转换和重算的临时文件可经单独授权的 `shell` 复制到工作区。Linux task 镜像提供中西文字体及 `python-docx`、`python-pptx` 和 `openpyxl`。自定义 Skills 需要单独选择 `skill` 并填写 `task.skill_names`。配置具名子 Agent 时，共用的 Office Skills 提供器关闭，任务启动会拒绝显式 `office` 授权。Office 文件写入任务工作区，DiOS 当前登记 Markdown 结果。
+
+开启 DiOS 的任务模型代理（Unix socket 或刷新路径）后，可显式授予 `shell`、`read`、`write` 和 `edit`。原生文件工具检查任务工作区路径，写入及 Shell 由 DSH 使用工作区写入策略执行。Shell 可读取和修改沙箱允许的文件。刷新凭据由独立 UID 的本地进程读取，引导文件在 DSH 启动前销毁。此模式使用带 `org.hqit.diagent.task-model-refresh=1` 的 Linux 镜像和默认非特权 Docker 配置。
+
+`task.subagents` 可配置具名子 Agent。每项填写唯一的 `name`、供主 Agent 选择时参考的 `description`、子 Agent 的 `prompt` 和 `tool_selection.tool_ids`。空工具名单只启用子 Agent 的文本推理。选择 `read`、`write` 或 `edit` 时需开启受管模型入口（Unix socket 或刷新路径）。
 
 ```json
 {
@@ -361,6 +384,11 @@ MCP（Model Context Protocol）服务器配置文件，用于连接外部工具�
 | `TRIGGER_MODE` | 否 | 配置中的 `trigger.mode` | 触发模式覆盖 |
 | `CRON` | 否 | 配置中的 `trigger.cron` | Cron 表达式覆盖 |
 | `INTERVAL_SECONDS` | 否 | 配置中的 `trigger.interval_seconds` | 间隔秒数覆盖 |
+| `DIAGENT_TASK_MODEL_SOCKET` | 否 | - | 宿主提供的受管模型 Unix socket；设置后无需 refresh 文件即可启用 shell/文件/宿主工具 |
+| `DIAGENT_TASK_MODEL_REFRESH_PATH` | 否 | - | 受管模型刷新凭据文件；可与 socket 同时使用 |
+| `DIAGENT_TASK_PROTOCOL_DIR` | 否 | - | 写入 `events.ndjson`、`result.json` 和检查点的控制目录 |
+| `DIAGENT_TASK_HOST_TOOL_BRIDGE` | 否 | `false` | 允许 `task.host_tools` 受管宿主工具入口 |
+| `DIAGENT_TASK_CUSTOM_SKILLS` | 否 | `false` | 允许 `task.extra_skill_roots` 只读技能快照 |
 
 ### 使用 docker run
 

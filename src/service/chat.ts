@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
+import { isSafeBearerToken } from '../bearer-token.js';
 import { mcpProfileRows, writeChatProfile } from '../dsh/profile.js';
 import type { ChatHistoryMessage } from '../dsh/plugins/chat-history.js';
 import { runDshTurn } from '../dsh/task-runtime.js';
@@ -155,7 +156,7 @@ async function resolveChatModel(
     if (hasShell && (hasLocalCredential || await legacyCatalogContainsModelCredential(legacyCatalogPath))) {
       throw new ChatRequestError(credentialError);
     }
-    if (!grant.token || !/^[A-Za-z0-9._~+/-]{1,2048}={0,2}$/.test(grant.token)) {
+    if (!isSafeBearerToken(grant.token)) {
       throw new ChatRequestError('A per-turn model proxy grant is required');
     }
     const name = requestedModel || env.LLM_DEFAULT_MODEL;
@@ -215,16 +216,49 @@ async function resolveChatModel(
 
 function managedMcpPlugins(proxyUrl: URL, claims: unknown): ReturnType<typeof mcpProfileRows> {
   const prefix = proxyUrl.pathname.match(/^(.*)\/api\/internal\/model-proxy\/v1\/?$/)?.[1];
-  if (prefix === undefined || claims === null || typeof claims !== 'object' || Array.isArray(claims)) {
+  if (claims === null || typeof claims !== 'object' || Array.isArray(claims)) {
     throw new Error('Invalid managed MCP configuration');
   }
   const servers = Object.fromEntries(Object.entries(claims).map(([name, value]) => {
-    const { grant_id: grantId, token } = record(value);
+    const claim = record(value);
+    const { grant_id: grantId, token } = claim;
+    if (Object.hasOwn(claim, 'url')) {
+      let endpoint: URL;
+      try {
+        if (typeof claim.url !== 'string') throw new Error();
+        endpoint = new URL(claim.url);
+      } catch {
+        throw new Error('Invalid managed MCP grant');
+      }
+      if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password
+        || (Object.hasOwn(claim, 'token') && !isSafeBearerToken(token))) {
+        throw new Error('Invalid managed MCP grant');
+      }
+      const headers: Record<string, string> = {};
+      if (Object.hasOwn(claim, 'headers')) {
+        const supplied = claim.headers;
+        if (supplied === null || typeof supplied !== 'object'
+          || ![Object.prototype, null].includes(Object.getPrototypeOf(supplied))) {
+          throw new Error('Invalid managed MCP grant');
+        }
+        for (const [key, value] of Object.entries(supplied)) {
+          if (!key || /[\r\n]/.test(key) || typeof value !== 'string'
+            || (token !== undefined && key.toLowerCase() === 'authorization')) {
+            throw new Error('Invalid managed MCP grant');
+          }
+          Object.defineProperty(headers, key, { value, enumerable: true, configurable: true, writable: true });
+        }
+      }
+      if (token !== undefined) headers.Authorization = 'Bearer ' + token;
+      return [name, { transport: 'streamable_http', url: endpoint.href,
+        headers }];
+    }
+    if (prefix === undefined) throw new Error('Invalid managed MCP configuration');
     if (typeof grantId !== 'string' || !/^[0-9a-f]{32}$/.test(grantId)
-      || typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+      || !isSafeBearerToken(token)) {
       throw new Error('Invalid managed MCP grant');
     }
-    // 代理凭据只能交给当前部署的 DiOS 网关，授权响应只带标识。
+    // 无 URL 的兼容授权仍由模型代理路径定位 DiOS 网关。
     const endpoint = new URL(proxyUrl);
     endpoint.pathname = prefix + '/api/internal/e2ag/mcp/' + grantId;
     return [name, { transport: 'streamable_http', url: endpoint.href,
