@@ -12,6 +12,18 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 镜像交付
 
+- [x] 收口 `task-base` / `service` 双纯净底座，`office-task` 作为继承完整任务能力的兼容别名。构建期裁掉 WASM Office、经运行时依赖核查可移除的 UI/实验包及 source maps；保留 SDK 协议和 CLI 启动依赖。临时 fixture 对 `pruneRuntime(rootDir)` 的逐项红绿、本地构建与全量测试、独立代码/HLD 评审均完成。CI 保留 `diagent-task:ci` / `diagent-service:ci` 测试标签及 `agent-task` / `agent-service` 发布仓库，Task 测试清单与 `test:task` 完全一致。
+
+  独立代码与 HLD 评审通过，无剩余阻塞。两路均指出跨层删除不能减少下载体积，runtime 因此使用 BuildKit 只读挂载 build，在同一 `RUN` 中复制并裁剪依赖。`pruneRuntime(rootDir)` 由 Docker 构建 CLI 与临时 fixture 共用；`runtime` 由两种入口共用，`office-task` 直接继承任务入口与标签。没有第二套裁剪策略调用者，不引入 Strategy、Factory 或注册表，避免额外接口与配置成本。静态启动依赖、生产 `ajv`、Task 测试清单完全一致及只读挂载均已复核；裁剪后 Linux 运行证据仍待补齐。
+
+  TDD 证据（Windows / Node 24.22.1）：Office 用例对空实现先报告注册仍存在；候选 UI/实验/原生包用例先报告目录未删除；嵌套 source maps 用例先报告 map 仍存在，三轮分别实现后通过。最终 `node --test tests/prune-runtime.test.mjs` **11 项全部通过**，同时覆盖三条注册各自缺失/重复时抛错、缺失预期 WASM 包时不改 profile、保留协议包和运行文件、CLI 与 CRLF。fixture 全部位于项目 `.cache` 并由测试清理，开发 `node_modules` junction 未修改。
+
+  首轮 `npm test` 为 189 项、170 通过、18 平台跳过，既有 Task 综合集成用例触及 120 秒上限而取消（日志 `.cache/runtime-tests.log`）。同一用例单独重跑耗时 80.5 秒通过（`.cache/runtime-task-recheck.log`），没有修改实现或放宽超时；首轮超时原因未确定。
+
+  最终 `npm test`（含 `npm run build`）运行全部 11 个测试文件：**189 项，171 通过、18 平台跳过、0 失败、0 取消**，日志 `.cache/runtime-tests-final.log`。同一 Task 综合用例在全量复验中耗时 79.9 秒通过。工作流 YAML、Compose 双目标和八个 Task 测试文件的逐字一致性检查通过，`git diff --check` 干净。Docker 专用 ignore 已放行新脚本路径，独立代码评审复核通过；历史固定提交构建示例已标明仅适用于历史目标。
+
+- [x] 本地 Linux Docker 构建与裁剪后全量回归及基准实测完成：使用 `docker build` 构建 `diagent-task-base:slim-test` 与 `diagent-service:slim-test`（两张镜像均为 `1.43 GB`，容器内 `/app/node_modules` 为 `757 MiB`，较此前已裁 WASM 的 `chatecnu/diagent-office-runtime:0.2` 的 `2.06 GB` / `1,090 MiB` 再降 `630 MB` / `-30.6%`）。在新构建镜像内运行完整 CI 测试清单：`task-base` 9 个文件（含 `prune-runtime`）**103/103 全通过**，`service` `dsh-service.test.mjs` **77 通过、1 项非 Linux 专用跳过、0 失败**。同口径零延迟模拟模型基准实测：Service 纯文本单轮启动 P50 由 `3,967 ms` 降至 `1,588 ms`（-60.0%）、峰值 RSS 由 `385.9 MiB` 降至 `319.2 MiB`（-17.3%）；Service 5 并发 P50 由 `6,452 ms` 降至 `2,871 ms`、峰值 RSS 由 `1,792.2 MiB` 降至 `1,425.6 MiB`（-20.5%）；Task 4 步混合工具链总耗时由 `6,271 ms` 降至 `3,085 ms`（步间 `63/76/45 ms`）、峰值 RSS 由 `543.3 MiB` 降至 `469.4 MiB`。远程 CI 与 Registry 镜像发布仍由操作者执行。
+
 - [x] 从 `d9984e4` 生成同版本 Linux amd64 task、service 参考镜像。task 回归 11 项通过。`dios-diagent-service:dsh-d9984e4` 镜像 ID 为 `sha256:1791677fceef96ac1b3deabd88e7db02da0ea5ee0360b75b7eaf6f2427186a20`，服务回归 3 项通过。
 - [x] 确定发布候选的锁定依赖。DSH 统一升级至 `0.2.2-rc.3`，YAML 升级至 `2.9.1`。DSH 仍固定旧的 `undici`、`fflate` 和 MCP client，临时覆写到 `8.12.2`、`0.8.3` 和 `2.3.0`。npm 生产依赖审计由 211 项降到 0 项，Linux task 11 项和 service 3 项回归通过。后续 DSH 若采用已修复版本，移除对应覆写并复验。
 - [x] 新增 DSH 双镜像发布工作流。同一源码修订构建并测试两张镜像，手动发布使用完整提交 SHA，双镜像推送成功后记录两个仓库 digest。DiOS 三种部署 Compose 均验证了独立 digest 覆写及旧默认值。
@@ -22,6 +34,12 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 ## 当前 ticket
 
 - [ ] 将最小内核与双镜像两个提交整合到 `af380a2`：保留运行时加固与授权能力包，核对 CI 测试清单，完成 Windows 构建、全量回归和独立代码/HLD 评审。原 worktree 的 Git 元数据超出沙箱可写范围，先在项目内隔离副本重放并验证，原分支更新待执行。
+
+  2026-12-01 隔离副本验收（Windows / Node 24.18.0）：在 `af380a2` 之上重放原 `599b6aa`、`cae7157`，保留两项逻辑提交。兼容默认文件能力缺少守卫的用例先报告 `false !== true`，统一 `hasFiles` 判定后通过；文件能力包与守卫使用同一判定。保留技能只读根及 8 KiB 二进制保护、宿主诊断、模型参数和请求上限，移除 `officeTools`，将 Office 检查点用例同步为拒绝，并为只读根测试显式授权 `read`。
+
+  `npm run build` 通过；`npm test` 全部 12 个测试文件共 **268 项，250 通过、18 平台跳过、0 失败、0 取消**，其中加固契约 76 项及裁剪 fixture 11 项全部通过。Task 综合集成耗时 82.5 秒。CI YAML 解析后的 Task Node 参数与 `test:task` 逐字一致，包含 `task-runtime-hardening.test.mjs`；`git diff --check` 干净。宿主诊断、模型请求插件、模型桥和 schema 与上游逐文件一致；Dockerfile、裁剪脚本、Compose 和裁剪测试与原瘦身提交逐文件一致。
+
+  独立代码与 HLD 评审通过；代码评审独立复跑 33 项契约测试通过，HLD 发现的退场 Office 无效断言已删除并复核。继续共用 `writeProfile`、工具名单及 `pruneRuntime(rootDir)`，不引入能力注册表、Strategy 或 Factory。原 worktree 的 Git 元数据位于相邻仓库，沙箱拒绝创建 rebase 状态；隔离副本结果通过本地 Git bundle 交付，原分支引用更新仍待操作者执行。历史临时日志按要求清理，运行中的捕获输出文件可能仍被外部进程占用。
 
 - [x] 收紧任务工具与技能读取授权，并统一检查点本地工具名单。按配置/schema、检查点、技能路径和宿主错误边界逐项红绿验证；代码/HLD 双审及本地回归通过。Linux 容器复验、提交和推送由父 Agent 执行。
 

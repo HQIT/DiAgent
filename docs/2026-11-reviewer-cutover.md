@@ -46,6 +46,8 @@ for agent in agents:
 
 ## 准备固定版本的候选镜像
 
+当前源码的构建目标为 `task-base` 和 `service`，`office-task` 是任务兼容别名。下方 `task` 命令仅适用于示例指定的历史提交；构建当前版本时使用 [README](../README.md#typescript--dsh-一次性任务试点) 中的 Compose 命令。
+
 下面用已验证的参考提交 `d9984e4e0f2a2d1bbd7b5435613040e9522c0177` 演示手动构建 `task`，供本地演练。Docker 基础镜像和系统包可能随时间变化，正式验收使用发布工作流记录的 digest。以下以 Linux x86_64 为例，先确认验收主机的 Docker 架构。
 
 ```bash
