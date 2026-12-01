@@ -13,12 +13,13 @@
     "task-api:dsh": "node dist/task-api/server.js",
     "test:task-api": "npm run build && node --test tests/standalone-task-api.test.mjs",
     "test:service": "npm run build && node --test tests/dsh-service.test.mjs",
-    "test:task": "npm run build && node --test --test-concurrency=1 tests/dsh-task.test.mjs tests/publish-event.test.mjs tests/task-result-protocol.test.mjs tests/task-tool-events.test.mjs tests/task-host-tools.test.mjs tests/task-custom-skills.test.mjs tests/task-protocol-schema.test.mjs tests/task-artifacts.test.mjs"
+    "test:task": "npm run build && node --test --test-concurrency=1 tests/dsh-task.test.mjs tests/publish-event.test.mjs tests/task-result-protocol.test.mjs tests/task-tool-events.test.mjs tests/task-host-tools.test.mjs tests/task-custom-skills.test.mjs tests/task-protocol-schema.test.mjs tests/task-artifacts.test.mjs tests/task-runtime-hardening.test.mjs"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/dsh": "0.2.2-rc.3",
     "@deepseek-ai/dsh-agent": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-fs-patch": "0.2.2-rc.3",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.3",
     "@deepseek-ai/dsh-mcp-client": "0.2.2-rc.3",
     "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.3",
