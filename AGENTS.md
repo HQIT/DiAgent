@@ -7,4 +7,5 @@
 - 本地任务构建与验证命令见 [README](README.md#typescript--dsh-一次性任务试点)。容器部署和 CI 由操作者执行。
 - 常驻服务启动与验证命令见 [README](README.md#typescript--dsh-常驻服务试点)。
 - 修改独立任务 API、profile 装配或容器状态回收时，按 [独立任务 HTTP 接口](README.md#独立任务-http-接口) 核对部署边界和运行回归。
-- 本地构建 DSH 镜像使用 `docker compose build agent-task agent-service`，DiOS 的开发配置使用同一对 `dsh-dev` 镜像。
+- 本地构建 DSH 镜像使用 `docker compose build agent-task agent-service`，目标分别为纯净的 `task-base` / `service`；`office-task` 仅为任务兼容别名。能力标签与构建裁剪边界见 [README](README.md#typescript--dsh-一次性任务试点)。DiOS 的开发配置使用同一对 `dsh-dev` 镜像。
+- 裁剪脚本只在构建期独立安装目录执行；本地使用 `node --test tests/prune-runtime.test.mjs` 验证临时 fixture，禁止对开发用 `node_modules` junction 执行。全量本地验收使用 `npm test`。

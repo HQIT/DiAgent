@@ -10,24 +10,40 @@ import { writeChatProfile } from '../dist/dsh/profile.js';
 import { completeChat } from '../dist/service/chat.js';
 import { createServiceServer } from '../dist/service/server.js';
 import * as serviceServer from '../dist/service/server.js';
+import { assertProfile } from './profile-contract.mjs';
 
-test('the default Chat profile gives DSH an explicit empty tool and Skill selection', async () => {
+async function chatProfileRows(toolIds = [], skillNames = []) {
   await mkdir('.cache', { recursive: true });
   await using home = await mkdtempDisposable(join(process.cwd(), '.cache', 'diagent-chat-profile-'));
   const path = await writeChatProfile({
     model: { name: 'fixture-model', baseURL: 'http://model.test/v1', apiKey: 'fixture' },
     personaPrefix: 'Fixture assistant', temperature: 0.7, stepLimit: 100,
-    skillsDir: join(home.path, 'skills'), skillNames: [], toolIds: [],
+    skillsDir: join(home.path, 'skills'), skillNames, toolIds,
     mcpPlugins: [], history: [], streamText: false,
   }, home.path);
-  const rows = JSON.parse(await readFile(path, 'utf8'));
-  const skills = rows.find(row => row.id === 'skill-filesystem');
+  return JSON.parse(await readFile(path, 'utf8'));
+}
+
+test('the default Chat profile gives DSH an explicit empty tool and Skill selection', async () => {
+  const rows = await chatProfileRows();
   const entries = rows.flatMap(row => row.insert ?? []);
   const selection = entries.find(row => row.id === 'diagent-tool-selection');
-  assert.deepEqual(skills.config, { includeDefaultRoots: false, customSkillDirs: [], watch: false });
+  assertProfile(rows);
   assert.deepEqual(selection.config, { toolIds: [], mcpServerNames: [] });
   assert.equal(rows.find(row => row.id === 'session-log-deepseek').disabled, true);
   assert.deepEqual(entries.map(row => row.id), ['diagent-tool-selection', 'diagent-model-request']);
+});
+
+test('a Chat skill grant enables only the skills capability', async () => {
+  assertProfile(await chatProfileRows(['skill']), ['skills']);
+});
+
+test('a Chat without a skill grant never resolves unselected skill directories', async () => {
+  assertProfile(await chatProfileRows([], ['unavailable-skill']));
+});
+
+test('a Chat shell grant enables only the shell capability', async () => {
+  assertProfile(await chatProfileRows(['shell']), ['shell']);
 });
 
 test('GET /health reports the service is alive', async () => {

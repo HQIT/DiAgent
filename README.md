@@ -69,7 +69,13 @@ npm ci --ignore-scripts
 npm run test:task
 ```
 
-本地运行时，先执行 `npm run build`，设置 `TASK_CONFIG` 指向一次性任务的 JSON/YAML 文件，再执行 `npm run task:dsh`。用 `docker compose build agent-task` 构建 `dios-diagent-task:dsh-dev`。两个 Compose 服务共用 `docker/agent-task-dsh/Dockerfile`，分别构建 `task` 和 `service` 目标。
+本地运行时，先执行 `npm run build`，设置 `TASK_CONFIG` 指向一次性任务的 JSON/YAML 文件，再执行 `npm run task:dsh`。用 `docker compose build agent-task` 构建 `dios-diagent-task:dsh-dev`。两个 Compose 服务共用 `docker/agent-task-dsh/Dockerfile`，分别构建 `task-base` 和 `service` 目标。二者共用已裁剪的 `runtime`，仅安装最小系统工具，不含中文字体或 Python Office venv。旧 `task` 目标已移除；`office-task` 是 `task-base` 的轻量兼容别名，继承任务入口、权限为 `0700` 的 `/run/diagent` 和完整能力标签。原生 LibreOffice 及业务字体由下游业务镜像安装。
+
+`task-base` 与 `office-task` 声明以下 `org.hqit.diagent.*` 标签，值均为 `1`：`task-tool-selection`、`task-model-refresh`、`model-socket`、`task-subagents`、`task-subagent-resources`、`host-tools`、`custom-skills`。
+
+构建期 `docker/agent-task-dsh/prune-runtime.mjs` 精确移除 SDK 的 `office-kit`、`tool-office`、`skill-office` 注册及 WASM Office 包，保留协议依赖 `dsh-office-kit`。它还删除 `dsh-client-ui-*`、`dsh-web-frontend`、`dsh-web-app`、`dsh-experimental-*`、`dsh-cua*`、`dsh-acp-app`、`dsh-plugin-market`、`dsh-deepseek-chat-import`，顶层 `sherpa-onnx*`、`node-pty`，以及 `@deepseek-ai` 下递归的 `*.map`。运行文件和非白名单包保留。runtime 使用 BuildKit 只读挂载 build 的依赖，在同一个 `RUN` 层中复制并裁剪，避免被删内容留在镜像下层。注册不满足单次匹配或必需 Office 包缺失时构建立刻失败；依赖升级时需重新核查启动链路，详见 [运行时兼容性](docs/2026-11-task-runtime-compatibility.md)。
+
+本地全量验证使用 `npm test`，包含构建、Task、Service、独立 API 和裁剪脚本测试。单独验证裁剪使用 `node --test tests/prune-runtime.test.mjs`，只修改 `.cache` 内的临时 fixture；不要在开发用的 `node_modules` junction 上执行裁剪 CLI。CI 的 Task 镜像测试清单与 `npm run test:task` 一致，只读挂载 `tests/`、`schema/`、`workspace/`；裁剪脚本测试单独挂载脚本目录。真实 Linux 镜像构建和容器回归由操作者执行。
 
 试点支持 OpenAI-compatible 模型、指定 Skills 与 Streamable HTTP MCP，保留配置的结果文件名和任务退出码。一次性任务的每轮模型请求仅在配置 `task.temperature` 时发送温度，范围为 0–2，允许显式 `0`；省略时由模型提供方决定。具名子 Agent 的存量配置、独立触发器及 Chat/SSE 按兼容基线验收。 [v0.1 兼容基线](docs/2026-11-diagent-v0.1-compatibility-baseline.md)
 
@@ -121,15 +127,18 @@ Task profile 关闭桌面展示和文件引用提示，不注入 Harness 身份�
 
 `task.tool_selection` 接受形如 `{"tool_ids":["skill","mcp"]}` 的对象，可选择 `skill`、`mcp` 和 `publish_event`。显式 `{"tool_ids":[]}` 关闭主 Agent 的常规工具，任务入口仍保存文本结果和日志。配置具名子 Agent 时，主 Agent 仍可委托给这些子 Agent。省略该字段沿用兼容默认值。选择 `skill` 时填写 `task.skill_names`。选择 `mcp` 时提供 MCP 配置，`task.tools` 若为非空名单会进一步过滤实际工具名。选择 `publish_event` 时需启用部署侧的事件开关。Task 镜像以 `org.hqit.diagent.task-tool-selection=1` 标明支持此契约。
 
-省略 `task.tool_selection` 且未配置具名子 Agent 时，一次性任务可以加载 DSH 自带的 Office Skills。受管的一次性任务可在名单中显式选择 `office`，例如 `{"tool_ids":["office","shell"]}`。成功加载内置 `office`、`office-docx`、`office-pptx` 或 `office-xlsx` 后，DSH 会开放 `office_convert`、`office_render` 和 `office_recalculate`。用于渲染、PDF 转换和公式重算的内置操作 Skills 也可加载。`office_render` 向模型返回页面图片，需要模型路由声明支持图片输入。
+内置 WASM Office 已退场，`task.tool_selection.tool_ids` 中的 `office` 会返回配置错误，独立任务 HTTP 控制器也会在启动容器前返回 500。Office 业务应使用纯净 `task-base` 加原生 LibreOffice 的业务镜像，并分别授权 `skill`、`shell` 和文件工具。此处只定义迁移方向，不提供该业务镜像。
 
 对支持图片输入的模型，在 `models.models.<模型别名>` 设置 `"input_modalities": ["text", "image"]`。省略该字段时，DSH 按原有规则解析模型输入能力。
 
 可选的 `models.models.<模型别名>.max_tokens` 为正安全整数，用于模型最大输出和 DSH 压缩时的完成 Token 预留。省略时保留 SDK 默认行为。受管模型桥接受最多 16 MiB 文本请求或 32 MiB 图片路由请求；宿主工具调用上限仍为 256 KiB。
 
-显式 Office 授权要求 Linux task 镜像和受管模型入口：`DIAGENT_TASK_MODEL_SOCKET` 指向宿主 Unix socket，或 `DIAGENT_TASK_MODEL_REFRESH_PATH` 指向受管模型授权文件，适用于一次性 CLI 入口。独立任务 HTTP 控制器缺少受管模型代理，提交显式 `office` profile 时会返回配置错误。Office 工具的输入可来自任务工作区或已配置的只读根，转换和重算的临时文件可经单独授权的 `shell` 复制到工作区。Linux task 镜像提供中西文字体及 `python-docx`、`python-pptx` 和 `openpyxl`。自定义 Skills 需要单独选择 `skill` 并填写 `task.skill_names`。配置具名子 Agent 时，共用的 Office Skills 提供器关闭，任务启动会拒绝显式 `office` 授权。Office 文件写入任务工作区，DiOS 当前登记 Markdown 结果。
+Task 与 Chat 共用最小 DSH 内核，关闭桌面提示、遥测、内置 WASM Office、Web/PTC/团队/目标及外部账号插件，`system-prompt` 显式关闭 harness 身份前缀。文件、Shell、Skills 和子 Agent 插件仅在相应授权存在时加载。Task 合并主 Agent 与具名子 Agent 的文件及 Skills 需求；具名子 Agent 只通过 `delegate_<name>` 委托。Chat 当前只开放获准的 Shell 与 Skills，不开放文件和子 Agent 工具。省略 Task 工具名单保留文件、Skills 与泛化子 Agent 的兼容默认值；Shell 仍要求 Linux。
 
-开启 DiOS 的任务模型代理（Unix socket 或刷新路径）后，可显式授予 `shell`、`read`、`read_image`、`glob`、`grep`、`write` 和 `edit`。文件写入和编辑的路径限于工作区；读取、图片读取、搜索和已装配操作工具的输入可来自工作区、获准的技能目录、`extra_skill_roots` 或 `task.read_only_paths` 声明的只读根。仅授权 `skill` 时才加入主任务技能目录；指定 `skill_names` 时只开放所选技能子目录及其私有视图，不开放同级其他技能。具名子 Agent 只加入显式选择的角色技能子目录。只读根会去重，不存在或无法解析的可选根不会阻断其他有效根。`read_only_paths` 为非空路径字符串数组，相对路径按 workspace 解析；只开放容器内已存在的挂载，不创建挂载或扩大 Shell 权限。符号链接按规范化后的实际路径检查。原生 `read` 最多探测前 8192 字节，通过 NUL、通用文件签名和控制字节比例拒绝二进制内容，不按扩展名判断；`read_image` 不做文本内容检查。路径校验与实际打开仍是分步操作。写入及 Shell 由 DSH 使用工作区写入策略执行。Shell 可读取和修改沙箱允许的文件。刷新凭据由独立 UID 的本地进程读取，引导文件在 DSH 启动前销毁。此模式使用带 `org.hqit.diagent.task-model-refresh=1` 的 Linux 镜像和默认非特权 Docker 配置。
+DSH 初始化包含插件装配及首轮工具发现，等待上限为 30 秒；Task 和 Chat 各自的整体超时与取消可更早终止初始化。
+
+
+开启 DiOS 的任务模型代理（Unix socket 或刷新路径）后，可显式授予 `shell`、`read`、`read_image`、`glob`、`grep`、`write` 和 `edit`。文件写入和编辑的路径限于工作区；读取、图片读取和搜索的输入可来自工作区、获准的技能目录、`extra_skill_roots` 或 `task.read_only_paths` 声明的只读根。主任务获准 `skill` 时才加入技能目录；指定 `skill_names` 时只开放所选技能子目录及其私有视图，不开放同级其他技能。具名子 Agent 只加入显式选择的角色技能子目录。只读根会去重，不存在或无法解析的可选根不会阻断其他有效根。`read_only_paths` 为非空路径字符串数组，相对路径按 workspace 解析；只开放容器内已存在的挂载，不创建挂载或扩大 Shell 权限。符号链接按规范化后的实际路径检查。原生 `read` 最多探测前 8192 字节，通过 NUL、通用文件签名和控制字节比例拒绝二进制内容，不按扩展名判断；`read_image` 不做文本内容检查。路径校验与实际打开仍是分步操作。写入及 Shell 由 DSH 使用工作区写入策略执行。Shell 可读取和修改沙箱允许的文件。刷新凭据由独立 UID 的本地进程读取，引导文件在 DSH 启动前销毁。此模式使用带 `org.hqit.diagent.task-model-refresh=1` 的 Linux 镜像和默认非特权 Docker 配置。
 
 `task.subagents` 可配置具名子 Agent。每项填写唯一的 `name`、供主 Agent 选择时参考的 `description`、子 Agent 的 `prompt` 和 `tool_selection.tool_ids`。空工具名单只启用子 Agent 的文本推理。选择 `read`、`write` 或 `edit` 时需开启受管模型入口（Unix socket 或刷新路径）。
 

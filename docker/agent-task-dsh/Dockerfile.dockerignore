@@ -5,5 +5,5 @@
 !src/
 !src/**
 !docker/
-!docker/agent-task-office/
-!docker/agent-task-office/**
+!docker/agent-task-dsh/
+!docker/agent-task-dsh/prune-runtime.mjs
