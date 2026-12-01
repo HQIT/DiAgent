@@ -35,7 +35,7 @@ function chatChunk(identity: ChatCompletionIdentity, delta: object, finishReason
 }
 
 /** 读入有大小限制的 JSON。执行期间断开连接或超时会取消 DSH。 */
-async function handleChat(request: IncomingMessage, response: ServerResponse, env: NodeJS.ProcessEnv, sessions: LegacySessions): Promise<void> {
+async function handleChat(request: IncomingMessage, response: ServerResponse, env: NodeJS.ProcessEnv, sessions: LegacySessions, timeoutMs: number): Promise<void> {
   const disconnected = new AbortController();
   response.once('close', () => disconnected.abort());
   let signal = disconnected.signal;
@@ -62,12 +62,12 @@ async function handleChat(request: IncomingMessage, response: ServerResponse, en
     const [path, query] = (request.url ?? '').split('?', 2);
     const event = path === '/v1/events' ? legacyEventChat(input) : undefined;
     if (event) input = { messages: event.messages, model: new URLSearchParams(query).get('model') ?? undefined };
-    signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(290_000)]);
+    signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(timeoutMs)]);
     const isStreaming = typeof input === 'object' && input !== null && 'stream' in input && input.stream === true;
     const modelGrant = requestGrant(request);
     const sessionId = legacySessionId(input);
     if (sessionId && env.DIAGENT_MODEL_PROXY_URL) {
-      throw new ChatRequestError('Use DiOS to manage sessions for proxied Chat', 403);
+      throw new ChatRequestError('Managed model proxy mode requires the host to manage sessions', 403);
     }
     let sentRole = false;
     const run = async (chatInput: unknown) => completeChat(chatInput, env, signal, modelGrant, isStreaming ? async (identity, output) => {
@@ -121,7 +121,7 @@ async function handleChat(request: IncomingMessage, response: ServerResponse, en
 
 async function handleTools(response: ServerResponse, env: NodeJS.ProcessEnv): Promise<void> {
   if (env.DIAGENT_MODEL_PROXY_URL) {
-    sendJson(response, 403, { detail: 'Use the DiOS MCP catalog for managed tooling' });
+    sendJson(response, 403, { detail: 'Managed model proxy mode requires the host MCP catalog' });
     return;
   }
   const disconnected = new AbortController();
@@ -141,7 +141,7 @@ async function handleTools(response: ServerResponse, env: NodeJS.ProcessEnv): Pr
 
 async function handleSessions(request: IncomingMessage, response: ServerResponse, env: NodeJS.ProcessEnv, sessions: LegacySessions): Promise<void> {
   if (env.DIAGENT_MODEL_PROXY_URL) {
-    sendJson(response, 403, { detail: 'Use DiOS to manage sessions for proxied Chat' });
+    sendJson(response, 403, { detail: 'Managed model proxy mode requires the host to manage sessions' });
     return;
   }
   const path = (request.url ?? '').split('?', 1)[0];
@@ -179,6 +179,7 @@ async function handleSessions(request: IncomingMessage, response: ServerResponse
 
 /** 创建尚未监听的 HTTP 服务，部署入口负责选择绑定地址。 */
 export function createServiceServer(env: NodeJS.ProcessEnv = process.env): Server {
+  const timeoutMs = positiveInteger(env.DIAGENT_CHAT_TIMEOUT_MS, 'DIAGENT_CHAT_TIMEOUT_MS', 290_000, 2_147_483_647);
   const sessions = new LegacySessions(env);
   return createServer((request, response) => {
     if (request.method === 'GET' && request.url === '/health') {
@@ -187,7 +188,7 @@ export function createServiceServer(env: NodeJS.ProcessEnv = process.env): Serve
       return;
     }
     if (request.method === 'POST' && (request.url === '/v1/chat/completions' || request.url?.split('?')[0] === '/v1/events')) {
-      void handleChat(request, response, env, sessions);
+      void handleChat(request, response, env, sessions, timeoutMs);
       return;
     }
     if (request.method === 'GET' && request.url?.split('?')[0] === '/v1/tools') {
@@ -204,6 +205,22 @@ export function createServiceServer(env: NodeJS.ProcessEnv = process.env): Serve
   });
 }
 
+function positiveInteger(value: string | undefined, field: string, fallback: number, maximum: number): number {
+  if (value === undefined) return fallback;
+  const parsed = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > maximum) {
+    throw new Error(field + ' must be a positive integer <= ' + maximum);
+  }
+  return parsed;
+}
+
+/** 解析部署监听地址；端口不是 1..65535 的整数时同步抛错。 */
+export function serviceListenAddress(env: NodeJS.ProcessEnv = process.env): { host: string; port: number } {
+  return { host: env.DIAGENT_SERVICE_HOST ?? '0.0.0.0',
+    port: positiveInteger(env.DIAGENT_SERVICE_PORT, 'DIAGENT_SERVICE_PORT', 8000, 65535) };
+}
+
 if (import.meta.main) {
-  createServiceServer().listen(8000, '0.0.0.0');
+  const { host, port } = serviceListenAddress();
+  createServiceServer().listen(port, host);
 }

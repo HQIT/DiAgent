@@ -10,7 +10,10 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'node:url';
+import { isSafeBearerToken } from '../bearer-token.js';
 import type { TaskConfig } from './config.js';
+
+export { isSafeBearerToken } from '../bearer-token.js';
 
 const brokerUid = 65534;
 const textRequestLimit = 1024 * 1024;
@@ -141,7 +144,7 @@ async function serveBridge({ model, localKey, credentialFile, hostToolsEnabled }
     ? JSON.parse(await readFile(credentialFile, 'utf8')).refresh_token
     : undefined;
   if (credentialFile) await unlink(credentialFile);
-  if (refreshToken !== undefined && (typeof refreshToken !== 'string' || !/^[\w-]{43}$/.test(refreshToken))) {
+  if (refreshToken !== undefined && !isSafeBearerToken(refreshToken)) {
     throw new Error('Invalid refresh credential');
   }
   const base = model.baseURL.replace(/\/+$/, '');
@@ -159,7 +162,7 @@ async function serveBridge({ model, localKey, credentialFile, hostToolsEnabled }
       throw new RefreshRejected(response.status);
     }
     const { access_token: token } = await response.json();
-    if (typeof token !== 'string' || !/^[\w-]{43}$/.test(token)) throw new Error('Invalid replacement credential');
+    if (!isSafeBearerToken(token)) throw new Error('Invalid replacement credential');
     accessToken = token;
   }
 

@@ -11,8 +11,62 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { modelProfileRow, writeTaskProfile } from '../dist/dsh/profile.js';
 import { loadTaskConfig, parseModelConfig } from '../dist/task/config.js';
 import { openTaskModelBridge } from '../dist/task/model-bridge.js';
+import * as modelBridge from '../dist/task/model-bridge.js';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
+
+for (const token of ['eyJhbGci.test.signature', '14e4eebd-2ba9-498b-9073-035b7831a825',
+  'sk-host-key', 'a'.repeat(43), 'a'.repeat(2048), 'base64+/==', 'safe._~+/-']) {
+  test('model bridge accepts the safe Bearer token ' + token.slice(0, 48), () => {
+    assert.equal(modelBridge.isSafeBearerToken(token), true);
+  });
+}
+
+for (const [label, token] of Object.entries({ empty: '', whitespace: 'a b', newline: 'a\nb',
+  carriageReturn: 'a\rb', trailingNewline: 'safe\n', trailingCarriageReturn: 'safe\r',
+  tab: 'a\tb', control: 'a\0b', long: 'a'.repeat(2049),
+  paddingOnly: '=', innerPadding: 'a=b', excessPadding: 'a===', nonString: 123, absent: undefined })) {
+  test('model bridge rejects the unsafe Bearer token ' + label, () => {
+    assert.equal(modelBridge.isSafeBearerToken(token), false);
+  });
+}
+
+test('the managed model bridge refreshes a JWT credential to a UUID access token', {
+  skip: process.platform !== 'linux' || process.getuid?.() !== 0,
+}, async () => {
+  const refreshToken = 'eyJhbGci.test.signature';
+  const replacement = '14e4eebd-2ba9-498b-9073-035b7831a825';
+  const requests = [];
+  await using upstream = createServer((request, response) => {
+    request.resume();
+    requests.push([request.url, request.headers.authorization]);
+    if (request.url === '/v1/grants/refresh') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ access_token: replacement }));
+      return;
+    }
+    response.writeHead(request.headers.authorization === 'Bearer ' + replacement ? 200 : 401).end('refreshed');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  await mkdir(join(project, '.cache'), { recursive: true });
+  await using area = await mkdtempDisposable(join(project, '.cache', 'diagent-refresh-'));
+  const credential = join(area.path, 'refresh.json');
+  await writeFile(credential, JSON.stringify({ refresh_token: refreshToken }));
+  await using bridge = await openTaskModelBridge({ name: 'fixture',
+    baseURL: 'http://127.0.0.1:' + upstream.address().port + '/v1', apiKey: 'expired-token',
+  }, credential, AbortSignal.timeout(15_000));
+  const response = await fetch(bridge.model.baseURL + '/chat/completions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + bridge.model.apiKey }, body: '{}',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'refreshed');
+  assert.deepEqual(requests, [
+    ['/v1/chat/completions', 'Bearer expired-token'],
+    ['/v1/grants/refresh', 'Bearer ' + refreshToken],
+    ['/v1/chat/completions', 'Bearer ' + replacement],
+  ]);
+});
 
 async function officeProfileRows({ toolIds, subagents = [] } = {}) {
   const cacheDir = join(project, '.cache');
@@ -139,7 +193,7 @@ test('a task with named subagents does not register globally visible Office skil
   assert.equal(rows.find(row => row.id === 'skill-office').disabled, true);
 });
 
-async function officeTaskConfig({ subagents, managed = true, socket = '' } = {}) {
+async function officeTaskConfig({ subagents, managed = true, socket = '', env = {}, toolIds = ['office'] } = {}) {
   const cacheDir = join(project, '.cache');
   await mkdir(cacheDir, { recursive: true });
   await using workspace = await mkdtempDisposable(join(cacheDir, 'diagent-office-config-'));
@@ -149,11 +203,46 @@ async function officeTaskConfig({ subagents, managed = true, socket = '' } = {})
       provider: 'openai', model: 'fixture-model', base_url: 'http://model.test/v1',
     } } },
     task: { task: 'Edit the attached deck', workspace: workspace.path, subagents,
-      tool_selection: { tool_ids: ['office'] } },
+      tool_selection: toolIds === null ? undefined : { tool_ids: toolIds } },
   }));
   return await loadTaskConfig({
     TASK_CONFIG: path, DIAGENT_TASK_MODEL_REFRESH_PATH: managed ? join(workspace.path, 'refresh.json') : '',
     DIAGENT_TASK_MODEL_SOCKET: socket,
+    ...env,
+  });
+}
+
+test('a task protocol directory disables DiOS event publishing by default', async () => {
+  const config = await officeTaskConfig({ toolIds: null,
+    env: { DIAGENT_TASK_PROTOCOL_DIR: join(project, '.cache', 'protocol') } });
+  assert.equal(config.isDiosEventPublishingEnabled, false);
+});
+
+test('a task model socket disables DiOS event publishing by default', async () => {
+  const config = await officeTaskConfig({ toolIds: null, socket: join(project, '.cache', 'model.sock') });
+  assert.equal(config.isDiosEventPublishingEnabled, false);
+});
+
+test('a legacy task keeps DiOS event publishing enabled by default', async () => {
+  const config = await officeTaskConfig({ toolIds: null });
+  assert.equal(config.isDiosEventPublishingEnabled, true);
+});
+
+for (const [label, env, enabled] of [
+  ['explicit true with protocol', { DIAGENT_TASK_PROTOCOL_DIR: 'control', DIAGENT_ENABLE_DIOS_EVENTS: 'true' }, true],
+  ['explicit true with socket', { DIAGENT_TASK_MODEL_SOCKET: join(project, '.cache', 'model.sock'), DIAGENT_ENABLE_DIOS_EVENTS: 'true' }, true],
+  ['explicit false for legacy', { DIAGENT_ENABLE_DIOS_EVENTS: 'false' }, false],
+]) {
+  test('task DiOS event publishing respects ' + label, async () => {
+    const config = await officeTaskConfig({ toolIds: null, env });
+    assert.equal(config.isDiosEventPublishingEnabled, enabled);
+  });
+}
+
+for (const value of ['', 'TRUE', 'flase']) {
+  test('task DiOS event publishing rejects the setting ' + JSON.stringify(value), async () => {
+    await assert.rejects(officeTaskConfig({ toolIds: null, env: { DIAGENT_ENABLE_DIOS_EVENTS: value } }),
+      { message: 'DIAGENT_ENABLE_DIOS_EVENTS must be true or false' });
   });
 }
 
