@@ -2,7 +2,7 @@
 import { lstat, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isStreamableHttpTransport, TaskConfigError, taskFileTools, type TaskConfig } from '../task/config.js';
+import { isStreamableHttpTransport, TaskConfigError, type TaskConfig } from '../task/config.js';
 import type { ChatHistoryMessage } from './plugins/chat-history.js';
 
 const sharedDisabled = [
@@ -10,7 +10,7 @@ const sharedDisabled = [
 ];
 const taskDisabled = [
   'tool-web', 'tool-plugin-manager', 'tool-schedule', 'tool-ask-user', 'tool-goal',
-  'agent-instructions',
+  'agent-instructions', 'present', 'deliverable-file-references',
 ];
 const officePlugins = ['tool-office', 'skill-office'];
 const officeOperationTools = ['office_convert', 'office_render', 'office_recalculate'];
@@ -24,6 +24,7 @@ interface ProfileSettings {
   hasOffice?: boolean;
   hasNamedSubagents?: boolean;
   hasSubagentMcp?: boolean;
+  maxParallelToolCalls?: number;
 }
 
 interface ChatProfileConfig {
@@ -55,7 +56,11 @@ async function writeProfile(
   const { model, personaPrefix, skillRoots, hasShell } = settings;
   const modelRow = modelProfileRow(model);
   const sharedRows = [
-    { id: 'system-prompt', config: { personaPrefix } },
+    // Cordis 的配置补丁替换整个对象，必须保留 SDK 的空初始 Agent 列表。
+    ...(settings.maxParallelToolCalls === undefined ? [] : [{ id: 'agent-loop', config: {
+      agents: [], maxParallelToolCalls: settings.maxParallelToolCalls,
+    } }]),
+    { id: 'system-prompt', config: { personaPrefix, ...(entry === 'task' ? { includeHarnessIdentity: false } : {}) } },
     { id: 'skill-filesystem', config: { includeDefaultRoots: false, customSkillDirs: skillRoots, watch: false } },
     ...(hasShell ? [
       { id: 'bash-sandbox', config: { maxTimeoutMs: 1_800_000 } },
@@ -85,6 +90,7 @@ export function modelProfileRow(model: TaskConfig['model']): object {
     compat: { supportsDeveloperRole: false, maxTokensField: 'max_tokens' },
     models: [{
       id: model.name, contextWindow: model.contextWindow,
+      ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
       ...(model.inputModalities ? { input: model.inputModalities } : {}),
     }],
   } } } };
@@ -196,7 +202,7 @@ async function namedSubagentProfile(config: TaskConfig, home: string, personaPre
       { id: 'agent-preset-registry', name: '@deepseek-ai/dsh-agent-preset-registry', config: { default: rootPreset } },
       { id: rootPreset, name: '@deepseek-ai/dsh-agent-preset', config: { id: rootPreset, plugins: [] } },
       ...roles.flatMap(role => [
-        presetRow(role.preset, role.prompt + '\n\n本次任务的产物目录：' + runDirectory),
+        presetRow(role.preset, role.prompt + (config.appendOutputDirHint === false ? '' : '\n\n本次任务的产物目录：' + runDirectory)),
         { id: role.toolName, name: '@deepseek-ai/dsh-tool-subagent',
           config: { provider: 'spawn', agentPreset: role.preset, toolName: role.toolName, maxDepth: 1 } },
       ]),
@@ -234,12 +240,10 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
   const hasShell = process.platform === 'linux' && (config.toolIds === undefined || config.toolIds.includes('shell'));
   const hasExplicitOffice = config.toolIds?.includes('office') === true;
   if (hasShell) plugins.push(localPlugin('legacy-shell', config.toolIds && { bashDelegationOnly: true }));
-  if (hasExplicitOffice || config.subagents.some(role => role.toolIds.some(id => taskFileTools.includes(id)))
-      || config.toolIds?.some(id => taskFileTools.includes(id))) {
-    plugins.push(localPlugin('task-file-scope', {
-      workspace: config.workspace, officeTools: hasExplicitOffice ? officeOperationTools : [],
-    }));
-  }
+  plugins.push(localPlugin('task-file-scope', {
+    workspace: config.workspace, officeTools: officeOperationTools,
+    readOnlyRoots: [config.skillsDir, ...(config.extraSkillRoots ?? []), ...(config.readOnlyPaths ?? [])],
+  }));
   plugins.push(localPlugin('model-request', {
     temperature: config.temperature,
     ...(budgetMarker ? { stepLimit: config.stepLimit, budgetMarker } : {}),
@@ -257,7 +261,8 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
     }
     selectedMcpTools = toolNames;
   }
-  const personaPrefix = config.toolIds === undefined || config.toolIds.includes('shell') || config.toolIds.includes('write')
+  const personaPrefix = config.appendOutputDirHint !== false
+    && (config.toolIds === undefined || config.toolIds.includes('shell') || config.toolIds.includes('write'))
     ? config.systemPrompt + '\n\n本次任务的文件产物请写到：' + runDirectory
     : config.systemPrompt;
   const namedSubagents = config.subagents.length
@@ -293,6 +298,7 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
     // 子角色只订阅 MCP 工具。资源读取工具会绕过全局名单并注册到该会话。
     hasSubagentMcp: config.subagents.some(role => role.toolIds.includes('mcp')),
     personaPrefix: namedSubagents?.personaPrefix ?? personaPrefix,
+    maxParallelToolCalls: config.maxParallelToolCalls,
   }, plugins);
 }
 

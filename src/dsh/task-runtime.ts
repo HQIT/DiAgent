@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import type { TaskConfig } from '../task/config.js';
+import { taskMutatingFileTools, type TaskConfig } from '../task/config.js';
 import { openTaskModelBridge } from '../task/model-bridge.js';
 import { writeTaskProfile } from './profile.js';
 import { textDeltaRecord } from './plugins/chat-stream.js';
@@ -46,8 +46,8 @@ export async function runDshTask(
     refreshFile: config.managedModelRefresh,
   }, signal, Boolean(config.hostTools?.length)) : undefined;
   const execution = bridge ? { ...config, model: bridge.model } : config;
-  const writesWorkspace = config.toolIds === undefined || config.toolIds.some(id => ['shell', 'write', 'edit'].includes(id))
-    || config.subagents.some(role => role.toolIds.some(id => ['write', 'edit'].includes(id)));
+  const writesWorkspace = config.toolIds === undefined || config.toolIds.some(id => id === 'shell' || taskMutatingFileTools.includes(id))
+    || config.subagents.some(role => role.toolIds.some(id => taskMutatingFileTools.includes(id)));
   return await runDshTurn(execution, home => writeTaskProfile(execution, home, runDirectory, checkpoint?.budgetMarker), signal, log, {
     checkpoint,
     onTaskEvent,

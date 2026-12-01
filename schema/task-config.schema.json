@@ -49,6 +49,7 @@
         "base_url": { "type": "string", "minLength": 1, "description": "HTTP(S) model endpoint" },
         "api_key": { "type": "string" },
         "context_length": { "type": "integer", "minimum": 1 },
+        "max_tokens": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "input_modalities": {
           "type": "array",
           "uniqueItems": true,
@@ -64,9 +65,13 @@
       "properties": {
         "task": { "type": "string", "minLength": 1 },
         "system_prompt": { "type": "string" },
+        "append_output_dir_hint": { "type": "boolean", "default": true },
         "model": { "type": "string" },
         "workspace": { "type": "string" },
         "skills_dir": { "type": "string" },
+        "read_only_paths": {
+          "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S", "not": { "pattern": "\\u0000" } }
+        },
         "skill_names": { "$ref": "#/definitions/skillNames" },
         "extra_skill_roots": {
           "type": "array",
@@ -104,6 +109,7 @@
         "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
         "recursion_limit": { "type": "integer", "minimum": 1 },
         "max_tool_rounds": { "type": "integer", "minimum": 1 },
+        "max_parallel_tools": { "type": "integer", "minimum": 1, "maximum": 128 },
         "output": {
           "type": "object",
           "additionalProperties": false,
@@ -142,7 +148,7 @@
             "tool_ids": {
               "type": "array",
               "uniqueItems": true,
-              "items": { "enum": ["skill", "mcp", "read", "write", "edit"] }
+              "items": { "enum": ["skill", "mcp", "read", "read_image", "glob", "grep", "write", "edit", "apply_patch"] }
             }
           }
         },
