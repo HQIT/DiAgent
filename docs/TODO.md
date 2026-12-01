@@ -29,6 +29,10 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 - [x] 剥离 DiOS 耦合 Linux 复验：使用本地 `chatecnu/diagent-office-runtime:0.2` 镜像挂载编译后的 `dist/`、`tests/`、`schema/`、`docs/` 运行 9 个核心测试文件（152 项）：**149 通过、1 项非 Linux 专用跳过**；全部 18 项在 Windows 跳过的 Linux 专属用例（含 UID 65534 broker 的 JWT 刷新换取 UUID、Unix Socket、Service Shell/工具流/并发、跨进程检查点与宿主工具恢复）均在 Linux 容器通过。另 2 项未通过属于挂载/镜像差异（未挂 `workspace/` 致 schema 用例缺样例文件；`office-runtime` 已裁剪 SDK 内置 Office 工具，完整 `task` 目标镜像发布时由操作者补跑该条）。
 
+- [x] 通用无界面任务运行时加固（I-06 → I-11，按顺序验收）。六项逐项完成红绿测试及代码/HLD 双审，未增加任何业务专用逻辑或扩展名判断：错误翻译保留在宿主适配边界并有界透传 `statusCode`/`error_code`/`message`/`hint`；文件边界区分写/只读工具并支持只读根，文本 `read` 复用 SDK 做 8192 字节通用二进制嗅探；Task profile 关闭桌面展示/文件引用与 Harness 身份提示，新增可选 `append_output_dir_hint`；`temperature` 不再强注 `0.7`、新增可选 `model.max_tokens` 与 `task.max_parallel_tools`（保留 `agent-loop` `agents: []`）；受管模型桥文本请求上限提至 `16 MiB`（图像 `32 MiB`、宿主调用 `256 KiB`）。
+
+  验收证据（2026-12-01）：Windows Node 24 `npm run build` 通过、新增运行时与 schema 测试 **57/57**；使用本地 `chatecnu/diagent-office-runtime:0.2` Linux 容器挂载 `dist/`、`tests/`、`schema/` 运行完整 `test:task` 9 文件（100 项）**98 通过**（含全部 57 项新增用例、跨进程检查点与宿主工具恢复、10 项 `publish_event` 及 16/32 MiB 模型桥测试；另 2 项同属 `workspace/` 未挂载与 `office-runtime` 裁剪 `tool-office` 的镜像差异）。完整 `task` 目标镜像发布与真实模型 wire 回归待操作者合并后验收。
+
 - [x] 修复持久 Task 重建已选技能视图的 EEXIST。只复用私有目录内仍指向原授权位置的链接，拒绝根重定向、未授权条目及错误目标，不删除或覆盖未知数据。代码与 HLD 双审通过；自定义技能六项回归包含真实两个进程恢复已选镜像技能和自定义技能。完整 Task 标准名单 36 项、受影响 Chat 技能两项通过。验证使用现有镜像加编译代码，目标发布仍待验收。
 
 - [x] 为宿主已批准的具名业务工具提供原生 DSH 桥接，使用真实调用标识与取消信号，通过受管模型代理访问宿主。显式部署开关与工具名单生效，不放开普通 MCP 或子 Agent 检查点。SDK 八项回归通过，含真实两个进程恢复已完成宿主调用、外部提交一次、401 不重试和最坏 JSON 转义。代码与 HLD 独立审查通过；宿主修复 schema 冻结和交付前未决调用核对。验证使用现有镜像加编译代码，正式服务、发布和目标部署待验收。宿主范围见 llm-agent 的 `docs/office-capability-parity.md`。

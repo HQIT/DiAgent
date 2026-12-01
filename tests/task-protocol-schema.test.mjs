@@ -13,6 +13,29 @@ async function schema(name) {
   return JSON.parse(await readFile(join(root, 'schema', name), 'utf8'));
 }
 
+test('the task schema accepts optional runtime controls and rejects invalid field bounds', async () => {
+  const validate = new Ajv({ allErrors: true, strict: false }).compile(await schema('task-config.schema.json'));
+  const config = {
+    models: { default_model: 'fixture', models: { fixture: {
+      provider: 'openai', model: 'fixture', base_url: 'http://model.test/v1', max_tokens: 4096,
+    } } },
+    task: { task: 'Inspect data', max_parallel_tools: 4, append_output_dir_hint: false,
+      read_only_paths: ['/skills', 'reference'], temperature: 0 },
+  };
+  assert.equal(validate(config), true, JSON.stringify(validate.errors));
+  for (const patch of [{ max_parallel_tools: 0 }, { max_parallel_tools: 129 }, { max_parallel_tools: 1.5 },
+    { max_parallel_tools: '4' }, { append_output_dir_hint: 'false' }, { read_only_paths: '/skills' },
+    { read_only_paths: [1] }, { read_only_paths: [''] }, { read_only_paths: [' '] }, { read_only_paths: ['bad\0path'] },
+    { temperature: -1 }, { temperature: 3 }]) {
+    assert.equal(validate({ ...config, task: { ...config.task, ...patch } }), false, JSON.stringify(patch));
+  }
+  for (const max_tokens of [0, -1, 1.5, '4096', 9007199254740992]) {
+    assert.equal(validate({ ...config, models: { models: { fixture: {
+      ...config.models.models.fixture, max_tokens,
+    } } } }), false, String(max_tokens));
+  }
+});
+
 test('the bundled DSH task config satisfies the published schema', async () => {
   const validate = ajv.compile(await schema('task-config.schema.json'));
   const config = JSON.parse(await readFile(join(root, 'workspace/agent-task.dsh.json'), 'utf8'));
