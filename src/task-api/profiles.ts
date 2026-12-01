@@ -3,6 +3,64 @@ import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isStreamableHttpTransport } from '../task/config.js';
 import { isMissingPath, isObject, isPathSegment, TaskApiError } from './inputs.js';
+import { randomUUID } from 'node:crypto';
+import { validateTaskImage, validateTaskResources } from './docker.js';
+import { isGatewayUrl, modelAliasPattern, parseModelOverride, type ModelPool, type ResolvedUpstreamModel } from './models.js';
+
+export interface ProfileResources {
+  memory?: string;
+  cpus?: number;
+  pids_limit?: number;
+  timeout_ms?: number;
+}
+
+interface ProfileControl {
+  image?: string;
+  default_model?: string;
+  allowed_models?: string[];
+  allow_model_override?: boolean;
+  resources?: ProfileResources;
+}
+
+export interface LoadedTaskProfile {
+  taskConfig: { task: Record<string, unknown>; models: { default_model: string; models: Record<string, Record<string, unknown>> } };
+  upstreamModel?: ResolvedUpstreamModel;
+  image?: string;
+  resources?: ProfileResources;
+  hasMcpServers: boolean;
+  usesBroker: boolean;
+}
+
+async function readControl(profile: string): Promise<ProfileControl> {
+  try {
+    await lstat(join(profile, 'control.json'));
+    throw new TaskApiError(500, 'Private control.json must be outside the mounted profile');
+  } catch (error) {
+    if (!isMissingPath(error)) throw error;
+  }
+  let raw: unknown;
+  try {
+    const path = profile + '.control.json';
+    if (!(await lstat(path)).isFile()) throw new TaskApiError(500, 'Invalid private profile policy');
+    raw = JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (isMissingPath(error)) return {};
+    throw new TaskApiError(500, 'Cannot read private profile policy');
+  }
+  const fail = () => { throw new TaskApiError(500, 'Invalid private profile policy'); };
+  if (!isObject(raw) || Object.keys(raw).some(key => !['image', 'default_model', 'allowed_models', 'allow_model_override', 'resources'].includes(key))) return fail();
+  if (raw.image !== undefined) validateTaskImage(raw.image);
+  if (raw.default_model !== undefined && (typeof raw.default_model !== 'string' || !modelAliasPattern.test(raw.default_model))) return fail();
+  if (raw.allowed_models !== undefined && (!Array.isArray(raw.allowed_models)
+      || raw.allowed_models.some(alias => typeof alias !== 'string' || !modelAliasPattern.test(alias)))) return fail();
+  if (raw.allow_model_override !== undefined && typeof raw.allow_model_override !== 'boolean') return fail();
+  if (raw.resources !== undefined) {
+    if (!isObject(raw.resources) || Object.keys(raw.resources).some(key => !['memory', 'cpus', 'pids_limit', 'timeout_ms'].includes(key))) return fail();
+    const resources = raw.resources as ProfileResources;
+    validateTaskResources({ memory: resources.memory, cpus: resources.cpus, pidsLimit: resources.pids_limit, timeoutMs: resources.timeout_ms });
+  }
+  return raw as ProfileControl;
+}
 
 function profilePath(value: unknown): string {
   if (typeof value !== 'string') throw new TaskApiError(500, 'Invalid deployed profile asset path');
@@ -14,9 +72,7 @@ function profilePath(value: unknown): string {
 }
 
 function gatewayUrl(value: unknown): boolean {
-  if (typeof value !== 'string' || !URL.canParse(value)) return false;
-  const url = new URL(value);
-  return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+  return isGatewayUrl(value);
 }
 
 async function readMcpProfile(profile: string, relative: string): Promise<unknown> {
@@ -29,7 +85,7 @@ async function readMcpProfile(profile: string, relative: string): Promise<unknow
   return JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
 }
 
-async function mcpAssetPath(profile: string, path: unknown): Promise<string> {
+async function mcpAssetPath(profile: string, path: unknown, network: { enabled: boolean }): Promise<string> {
   if (path === '' || path == null) return '';
   const relative = profilePath(path);
   let servers: unknown;
@@ -45,22 +101,25 @@ async function mcpAssetPath(profile: string, path: unknown): Promise<string> {
     || !isStreamableHttpTransport(server.transport) || !gatewayUrl(server.url) || server.headers != null)) {
     throw new TaskApiError(500, 'Configure Streamable HTTP MCP gateway URLs without credentials, headers or query parameters');
   }
+  if (Object.keys(servers).length > 0) network.enabled = true;
   return '/profile/' + relative;
 }
 
-async function subagentAssets(profile: string, subagents: unknown): Promise<Record<string, unknown>[]> {
+async function subagentAssets(profile: string, subagents: unknown, network: { enabled: boolean }): Promise<Record<string, unknown>[]> {
   if (!Array.isArray(subagents) || subagents.some(role => !isObject(role))) {
     throw new TaskApiError(500, 'Invalid deployed task profile subagents');
   }
   return Promise.all(subagents.map(async role => ({
     ...role,
     ...(role.skills_dir == null ? {} : { skills_dir: '/profile/' + profilePath(role.skills_dir) }),
-    ...(role.mcp_config_path == null ? {} : { mcp_config_path: await mcpAssetPath(profile, role.mcp_config_path) }),
+    ...(role.mcp_config_path == null ? {} : { mcp_config_path: await mcpAssetPath(profile, role.mcp_config_path, network) }),
   })));
 }
 
 /** 模型和 MCP 使用部署网关。任务可读的配置和附件只包含非机密内容。 */
-export async function loadTaskProfile(profile: string, prompt: string): Promise<Record<string, unknown>> {
+export async function loadTaskProfile(profile: string, prompt: string, options: {
+  modelPool?: ModelPool; model?: string | Record<string, unknown>; localGrant?: string;
+} = {}): Promise<LoadedTaskProfile> {
   const path = join(profile, 'agent-task.json');
   let template: unknown;
   try {
@@ -74,17 +133,63 @@ export async function loadTaskProfile(profile: string, prompt: string): Promise<
     throw error;
   }
 
-  if (!isObject(template) || !isObject(template.task) || !isObject(template.models) || template.app !== undefined
-    || !isObject(template.models.models)) {
-    throw new TaskApiError(500, 'Expected task and inline models in the deployed task profile');
+  const control = await readControl(profile);
+  if (!isObject(template) || !isObject(template.task) || template.app !== undefined) {
+    throw new TaskApiError(500, 'Expected task in the deployed task profile');
   }
-  for (const model of Object.values(template.models.models)) {
-    if (!isObject(model) || model.api_key != null || !gatewayUrl(model.base_url)) {
+  if (template.models !== undefined && (!isObject(template.models) || !isObject(template.models.models))) {
+    throw new TaskApiError(500, 'Invalid inline models in deployed task profile');
+  }
+  const inline = isObject(template.models) && isObject(template.models.models) ? template.models : undefined;
+  for (const model of Object.values(inline?.models ?? {})) {
+    if (!isObject(model) || Object.hasOwn(model, 'api_key') || !gatewayUrl(model.base_url)) {
       throw new TaskApiError(500, 'Configure a model gateway URL without credentials or query parameters');
     }
   }
 
-  const { task, models } = template;
+  const { task } = template;
+  const resolve = (alias: string, status: number): ResolvedUpstreamModel => {
+    if (!options.modelPool?.has(alias)) throw new TaskApiError(status, 'Unknown model alias');
+    return options.modelPool.resolve(alias);
+  };
+  let upstreamModel: ResolvedUpstreamModel | undefined;
+  let alias: string;
+  if (isObject(options.model)) {
+    if (control.allow_model_override !== true) throw new TaskApiError(403, 'Model override is not allowed by this profile');
+    upstreamModel = parseModelOverride(options.model);
+    alias = upstreamModel.alias;
+  } else if (typeof options.model === 'string') {
+    alias = options.model;
+    if (control.allowed_models && !control.allowed_models.includes(alias)) throw new TaskApiError(403, 'Model alias is not allowed by this profile');
+    upstreamModel = resolve(alias, 400);
+  } else if (control.default_model) {
+    alias = control.default_model;
+    upstreamModel = resolve(alias, 500);
+  } else if (inline) {
+    if (typeof inline.default_model !== 'string' || !isObject(inline.models) || !isObject(inline.models[inline.default_model])) {
+      throw new TaskApiError(500, 'Invalid inline default model');
+    }
+    alias = inline.default_model;
+    if (options.modelPool?.has(alias)) upstreamModel = resolve(alias, 500);
+    else {
+      const model = inline.models[alias];
+      // 旧测试部署只含网关地址；缺少模型名时保留无 broker 的兼容配置。
+      if (isObject(model) && model.model !== undefined) {
+        try { upstreamModel = { ...parseModelOverride(model), alias }; } catch {
+          throw new TaskApiError(500, 'Invalid inline model configuration');
+        }
+      }
+    }
+  } else if (options.modelPool?.defaultModel) {
+    alias = options.modelPool.defaultModel;
+    upstreamModel = resolve(alias, 500);
+  } else throw new TaskApiError(500, 'No model configured for task profile');
+  const models = upstreamModel ? { default_model: alias, models: { [alias]: {
+    provider: upstreamModel.provider, model: upstreamModel.model, base_url: 'http://127.0.0.1/v1', api_key: options.localGrant ?? randomUUID(),
+    ...(upstreamModel.contextWindow === undefined ? {} : { context_length: upstreamModel.contextWindow }),
+    ...(upstreamModel.maxTokens === undefined ? {} : { max_tokens: upstreamModel.maxTokens }),
+    ...(upstreamModel.inputModalities === undefined ? {} : { input_modalities: upstreamModel.inputModalities }),
+  } } } : { default_model: alias, models: inline!.models as Record<string, Record<string, unknown>> };
   const selected = isObject(task.tool_selection) ? task.tool_selection.tool_ids : undefined;
   const roles = [task, ...(Array.isArray(task.subagents) ? task.subagents.filter(isObject) : [])];
   if (roles.some(role => isObject(role.tool_selection) && Array.isArray(role.tool_selection.tool_ids)
@@ -92,8 +197,12 @@ export async function loadTaskProfile(profile: string, prompt: string): Promise<
     throw new TaskApiError(500, 'Built-in WASM office tools are retired; use a native LibreOffice image with skill, shell, and file tools');
   }
   const skills = profilePath(task.skills_dir ?? 'skills');
-  const mcp = await mcpAssetPath(profile, task.mcp_config_path);
-  const subagents = task.subagents == null ? undefined : await subagentAssets(profile, task.subagents);
+  const network = { enabled: false };
+  const mcp = await mcpAssetPath(profile, task.mcp_config_path, network);
+  const subagents = task.subagents == null ? undefined : await subagentAssets(profile, task.subagents, network);
+  for (const role of subagents ?? []) {
+    if (role.model !== undefined) role.model = alias;
+  }
   if (subagents?.some(role => role.mcp_config_path)) {
     if (!Array.isArray(selected) || selected.includes('shell')) {
       throw new TaskApiError(500, 'Subagent MCP requires an explicit parent tool_selection without shell');
@@ -101,12 +210,13 @@ export async function loadTaskProfile(profile: string, prompt: string): Promise<
   }
 
   return {
-    models,
-    task: {
+    upstreamModel, usesBroker: !!upstreamModel, image: control.image, resources: control.resources, hasMcpServers: network.enabled,
+    taskConfig: { models, task: {
       ...task, task: prompt, workspace: '/workspace',
+      ...(task.model === undefined ? {} : { model: alias }),
       skills_dir: '/profile/' + skills,
       mcp_config_path: mcp,
       ...(subagents ? { subagents } : {}),
-    },
+    } },
   };
 }

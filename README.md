@@ -83,43 +83,7 @@ Task profile 关闭桌面展示和文件引用提示，不注入 Harness 身份�
 
 ### 独立任务 HTTP 接口
 
-在有本机 Docker CLI 和 DSH 一次性镜像的宿主机运行 `npm run build` 和 `npm run task-api:dsh`。设置 `DIAGENT_TASK_IMAGE` 为本机已存在的 task 镜像标签或 digest，例如用 `docker compose build agent-task` 构建的 `dios-diagent-task:dsh-dev`。设置 `DIAGENT_TASK_API_TOKEN` 为调度器的访问令牌。服务默认监听 `127.0.0.1:8001`，可用 `DIAGENT_TASK_API_HOST` 和 `DIAGENT_TASK_API_PORT` 修改。容器连接部署方设置的 `DIAGENT_TASK_DOCKER_NETWORK`，省略时用 Docker 默认网络。跨主机调用应在受控网络或有 TLS 的代理后进行。
-
-`DIAGENT_TASK_PROFILES_DIR` 默认是 `diagent-task-profiles`。每个 profile 在该目录下放一个 `<profile>/agent-task.json`，使用下面的一次性任务配置格式。部署方在 `models` 声明模型别名与 OpenAI 兼容网关地址，用 `task.mcp_config_path` 和 `task.skills_dir` 指向 profile 内的文件和目录。模型和 MCP 上游密钥由各自网关保管。profile 随容器只读挂载，其中的全部文件都应允许任务读取。独立入口拒绝配置中的供应商 API key、MCP 请求头，以及模型和 MCP URL 中的凭据字段。
-
-例如，`diagent-task-profiles/reviewer/agent-task.json` 可以只配置模型网关和系统提示：
-
-```json
-{
-  "models": {
-    "default_model": "reviewer",
-    "models": {
-      "reviewer": {
-        "provider": "openai",
-        "model": "reviewer",
-        "base_url": "http://model-gateway:8080/v1"
-      }
-    }
-  },
-  "task": {
-    "system_prompt": "评阅提交的文稿并说明修改建议。"
-  }
-}
-```
-
-网关地址须能从任务容器访问。外部调度器只选 profile，调度请求与工作区文件无法覆盖模型和 MCP 配置。
-
-请求都携带 `Authorization: Bearer <token>`。调度器可调用以下三个入口：
-
-| 请求 | 行为 |
-| --- | --- |
-| `POST /v1/tasks` | 提交 `{"profile":"reviewer","prompt":"评阅 draft.md","files":{"draft.md":"正文"}}`。返回 `202`、任务 ID 和 `Location`。JSON 上限 1 MiB，`files` 可省略，文件以 UTF-8 写入专用工作区根目录。 |
-| `GET /v1/tasks/{id}` | 轮询 `starting`、`running`、`completed` 或 `failed`。有进程退出码时返回 `exit_code`。Docker 暂时无法查询时返回 `503`，调度器可以稍后再查。 |
-| `GET /v1/tasks/{id}/artifacts` | 任务结束后，返回产物的相对路径和字节数。拼接经 URL 编码的产物路径后可下载文件。 |
-
-`DIAGENT_TASK_API_ROOT` 默认是 `diagent-jobs`。该目录应由单个控制器进程使用，状态和工作区保存在宿主机，控制器重启后可用原 ID 查询。调度器应轮询至终态，控制器在确认退出后回收任务容器，产物按部署方的保留策略清理。每次提交会新建任务，收到响应后应保存 ID，后续重试状态查询。该入口服务于同一部署信任域内的调度器。
-
-测试命令为 `npm run test:task-api`。
+独立任务控制平面的架构、安全边界、HTTP 接口、模型池、私有 profile 策略、容器资源限制和重启回收统一见 [控制平面文档](docs/control-plane.md)。本地运行需要 Node.js 24 和 Docker CLI；构建与定向验证使用 `npm run build` 和 `npm run test:task-api`。
 
 启用 DiOS 的一次性任务受管推理后，DiOS 负责供应商鉴权，并在容器私有配置中提供 OpenAI 兼容代理地址和短期任务凭据。DiAgent 沿用现有 `models` 配置读取它。独立调度器可按上文为 profile 配置自己的模型网关。
 

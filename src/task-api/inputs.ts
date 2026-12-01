@@ -1,4 +1,5 @@
 /** 校验外部任务输入与产物的相对路径。 */
+import { modelAliasPattern, parseModelOverride } from './models.js';
 /** 可作为 HTTP 响应公开的错误。消息只包含调用方可见的详情。 */
 export class TaskApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -27,14 +28,22 @@ export interface TaskInput {
   profile: string;
   prompt: string;
   files: Record<string, string>;
+  model?: string | Record<string, unknown>;
 }
 
 /** 提取提交参数。输入文件只写入工作区根目录，非法输入返回 HTTP 400。 */
 export function parseTaskInput(data: unknown): TaskInput {
-  if (!isObject(data) || Object.keys(data).some(key => !['profile', 'prompt', 'files'].includes(key))) {
+  if (!isObject(data) || Object.keys(data).some(key => !['profile', 'prompt', 'files', 'model'].includes(key))) {
     throw new TaskApiError(400, 'Expected profile, prompt and optional files');
   }
   const { profile, prompt, files = {} } = data;
+  if (data.model !== undefined) {
+    if (typeof data.model === 'string') {
+      if (!modelAliasPattern.test(data.model)) throw new TaskApiError(400, 'Invalid model alias');
+    } else {
+      parseModelOverride(data.model);
+    }
+  }
   if (typeof profile !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) || !isPathSegment(profile)) {
     throw new TaskApiError(400, 'Invalid profile name');
   }
@@ -51,5 +60,5 @@ export function parseTaskInput(data: unknown): TaskInput {
     names.add(folded);
     entries.push([name, content]);
   }
-  return { profile, prompt, files: Object.fromEntries(entries) };
+  return { profile, prompt, files: Object.fromEntries(entries), ...(data.model === undefined ? {} : { model: data.model as string | Record<string, unknown> }) };
 }

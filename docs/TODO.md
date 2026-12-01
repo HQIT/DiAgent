@@ -31,7 +31,7 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 - [ ] 在 GitHub Actions 运行发布工作流并登记两个仓库 digest。工作流需由仓库操作者执行。
 - [ ] 让目标环境分别按 digest 选择 task 和 service，走现有 [Reviewer 切换与回滚验收](2026-11-reviewer-cutover.md)，并验证常驻容器实际使用的镜像和回滚。两类镜像可独立切换，常驻服务切换还需满足下方兼容项。
 
-## 当前 ticket
+## 当前工作
 
 - [ ] 将最小内核与双镜像两个提交整合到 `af380a2`：保留运行时加固与授权能力包，核对 CI 测试清单，完成 Windows 构建、全量回归和独立代码/HLD 评审。原 worktree 的 Git 元数据超出沙箱可写范围，先在项目内隔离副本重放并验证，原分支更新待执行。
 
@@ -174,3 +174,12 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 - `DIAGENT_ENABLE_DIOS_EVENTS=false` 可关闭一次性任务的 `publish_event`。红绿测试覆盖工具从模型列表移除、工作区 `.env` 无法改回启用、DiOS 零请求和非法值报错。双评审确认该开关适合在 profile 装配时处理，MCP 保持独立装配。
 - `publish_event` 的代码评审发现自定义来源规则的字面方括号与 Python `fnmatch` 不兼容，已用红测复现并修复。倒序字符范围继续拒绝。另补了目录已注册且来源匹配、但来源未开放该类型时零次提交的覆盖。
 - `publish_event` 的 HLD 评审确认沿用 Cordis 插件接口。后续 Chat 可直接复用插件，届时按实际调用提取公共装配逻辑，各入口仍按各自的工具选择规则启用。DiOS 负责审批、去重与派发。
+
+## 独立任务控制平面
+
+- [x] 本地实现与验收完成：部署模型池、私有 profile 策略、每任务模型 broker、协议目录、容器资源隔离、并发限制、健康检查和重启回收。权威说明见 [控制平面](control-plane.md)，README 只保留入口链接。
+- TDD 证据：模型解析和 broker 模块先因缺失导出失败；Docker 参数、无内联模型的 profile、公开健康检查与重启回收分别红绿验证。独立评审发现的孤儿停止失败提前释放槽位、子 Agent 模型未同步、容器自报错误码影响占槽、非法空 provider 均有红测与通过复验；启动落盘保护覆盖成功与失败路径。
+- 验收环境：Windows / Node **24.22.1**。`npm run build` 零 TypeScript 错误；`node --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs` **61 项，60 通过、1 项 Unix 权限测试跳过**；`npm run test:task` **171 项，164 通过、7 项平台跳过**；`npm test` **321 项，302 通过、19 项平台跳过**。所有命令均 **0 失败、0 取消**。日志位于 `.cache/control-plane-api-tests.log`、`.cache/control-plane-task-tests.log`、`.cache/control-plane-full-tests.log`。
+- 独立代码与 HLD 评审均复核通过，无剩余阻塞。回收决策使用宿主持久化的 `stopPending`，不能由容器结果字段决定；停止失败继续占槽并扫描重试。`TaskDocker` 的实际调用者为 `TaskJobs` 与 HTTP/生命周期测试，broker factory 为任务装配与本地协议测试提供替换边界；资源校验由 Docker 和私有策略共用。没有额外 Repository、Strategy 或注册表的实际调用需求，避免增加配置和接口维护成本。
+- 已记录边界：Windows Node 使用命名管道测试，Linux 部署使用文件 socket；宿主 socket 路径限制为 104 字节。JSON usage 旁路上限 32 MiB、SSE 单行上限 1 MiB，无法提取时保持零 Token，统计不能替代账单。短协议根目录选项需在重启时保持一致。
+- [ ] 待操作者验证：Linux Docker 真实模型 socket 挂载、无网络任务推理、非空 MCP 网络、资源限制与重启回收。未执行部署、提交或推送。

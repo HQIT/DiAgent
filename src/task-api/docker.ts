@@ -1,12 +1,25 @@
 /** 在宿主机启动 DSH 一次性镜像，并通过固定容器名恢复查询。 */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { TaskApiError } from './inputs.js';
+
+export interface TaskResourceLimits {
+  memory?: string;
+  cpus?: number;
+  pidsLimit?: number;
+  timeoutMs?: number;
+}
 
 export interface TaskLaunch {
   id: string;
   workspace: string;
   profile: string;
   config: string;
+  protocolDir: string;
+  modelSocket?: string;
+  image?: string;
+  networkEnabled?: boolean;
+  resources?: TaskResourceLimits;
 }
 
 export interface ContainerState {
@@ -19,6 +32,7 @@ export interface TaskDocker {
   start(task: TaskLaunch): Promise<void>;
   inspect(id: string): Promise<ContainerState | undefined>;
   remove(id: string): Promise<void>;
+  stop?(id: string, timeoutSeconds?: number): Promise<void>;
 }
 
 const exec = promisify(execFile);
@@ -44,20 +58,57 @@ function isMissingContainer(error: unknown): boolean {
     && /^(?:Error(?: response from daemon)?: )?No such (?:container|object):/im.test(error.stderr);
 }
 
-/** 镜像和网络由部署方固定，调用方的数据不进入 Docker 选项。 */
-export function createTaskDocker(image: string, network?: string): TaskDocker {
-  if (!image || image.startsWith('-') || /\s/.test(image)) throw new Error('Invalid DIAGENT_TASK_IMAGE');
+/** 校验部署镜像，避免镜像位置被解释为命令选项。 */
+export function validateTaskImage(image: unknown): asserts image is string {
+  if (typeof image !== 'string' || !image || image.startsWith('-') || /[\s\p{Cc}]/u.test(image)) {
+    throw new TaskApiError(500, 'Invalid task image');
+  }
+}
+
+/** 资源限制在 CLI 和私有策略两处入口共享同一校验。 */
+export function validateTaskResources(resources: TaskResourceLimits): void {
+  const { memory, cpus, pidsLimit, timeoutMs } = resources;
+  if ((memory !== undefined && (typeof memory !== 'string' || !/^\d+(?:\.\d+)?[kmgKMG]?$/.test(memory) || parseFloat(memory) <= 0))
+      || (cpus !== undefined && (!Number.isFinite(cpus) || cpus <= 0 || cpus > 128))
+      || (pidsLimit !== undefined && (!Number.isSafeInteger(pidsLimit) || pidsLimit < 16 || pidsLimit > 65536))
+      || (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 2_147_483_647))) {
+    throw new TaskApiError(500, 'Invalid task resource limits');
+  }
+}
+
+/** 生成可独立验证的 Docker 参数；网络只按 MCP 配置显式开放。 */
+export function buildDockerRunArgs(image: string, network: string | undefined, defaults: TaskResourceLimits, task: TaskLaunch): string[] {
+  validateTaskImage(image);
+  if (task.image !== undefined) validateTaskImage(task.image);
+  validateTaskResources(defaults);
+  if (task.resources) validateTaskResources(task.resources);
+  const resources = { ...defaults, ...task.resources };
+  if (task.networkEnabled && !network) throw new TaskApiError(500, 'MCP tasks require DIAGENT_TASK_DOCKER_NETWORK');
+  return ['run', '--detach', '--pull=never', '--name', containerName(task.id),
+    '--mount', mount(task.workspace, '/workspace'),
+    '--mount', mount(task.profile, '/profile', true),
+    '--mount', mount(task.config, '/run/diagent/task.json', true),
+    '--mount', mount(task.protocolDir, '/run/diagent/protocol'),
+    '--env', 'TASK_CONFIG=/run/diagent/task.json',
+    '--env', 'OUTPUT_DIR=/workspace/output',
+    '--env', 'TRIGGER_MODE=once',
+    '--env', 'DIAGENT_ENABLE_DIOS_EVENTS=false',
+    '--env', 'DIAGENT_TASK_PROTOCOL_DIR=/run/diagent/protocol',
+    ...(task.modelSocket ? ['--env', 'DIAGENT_TASK_MODEL_SOCKET=' + task.modelSocket] : []),
+    ...(resources.timeoutMs ? ['--env', 'DIAGENT_TASK_TIMEOUT_MS=' + resources.timeoutMs] : []),
+    '--network', task.networkEnabled ? network! : 'none',
+    '--security-opt', 'no-new-privileges',
+    '--memory', resources.memory ?? '2g', '--cpus', String(resources.cpus ?? 2),
+    '--pids-limit', String(resources.pidsLimit ?? 256), task.image ?? image];
+}
+
+/** 镜像、资源和 MCP 网络由部署策略提供，调用方不能注入 Docker 选项。 */
+export function createTaskDocker(image: string, network?: string, defaults: TaskResourceLimits = {}): TaskDocker {
+  validateTaskImage(image);
+  validateTaskResources(defaults);
   return {
     async start(task) {
-      await docker(['run', '--detach', '--pull=never', '--name', containerName(task.id),
-        '--mount', mount(task.workspace, '/workspace'),
-        '--mount', mount(task.profile, '/profile', true),
-        '--mount', mount(task.config, '/run/diagent/task.json', true),
-        '--env', 'TASK_CONFIG=/run/diagent/task.json',
-        '--env', 'OUTPUT_DIR=/workspace/output',
-        '--env', 'TRIGGER_MODE=once',
-        '--env', 'DIAGENT_ENABLE_DIOS_EVENTS=false',
-        ...(network ? ['--network', network] : []), image]);
+      await docker(buildDockerRunArgs(image, network, defaults, task));
     },
     async inspect(id) {
       try {
@@ -66,6 +117,13 @@ export function createTaskDocker(image: string, network?: string): TaskDocker {
       } catch (error) {
         if (isMissingContainer(error)) return undefined;
         throw error;
+      }
+    },
+    async stop(id, timeoutSeconds = 5) {
+      try {
+        await docker(['stop', '-t', String(timeoutSeconds), containerName(id)]);
+      } catch (error) {
+        if (!isMissingContainer(error)) throw error;
       }
     },
     async remove(id) {

@@ -5,6 +5,9 @@ import { link, mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/pro
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createTaskApi } from '../dist/task-api/server.js';
+import { TaskJobs } from '../dist/task-api/jobs.js';
+import { randomUUID } from 'node:crypto';
+import { createConnection } from 'node:net';
 
 async function fixture(run) {
   await mkdir('.cache', { recursive: true });
@@ -213,3 +216,216 @@ test('a temporary Docker outage preserves the task and concurrent polls reconcil
     assert.equal(removed, 1);
   });
 }));
+
+test('health is public and concurrent submissions share a bounded slot released by result ingestion', () => fixture(async options => {
+  const states = new Map();
+  const launches = new Map();
+  const docker = {
+    async start(task) { launches.set(task.id, task); states.set(task.id, { status: 'running' }); },
+    async inspect(id) { return states.get(id); },
+    async remove(id) { states.delete(id); },
+  };
+  await callApi({ ...options, maxConcurrency: 1 }, docker, async request => {
+    const health = await request('/health', { headers: { Authorization: '' } });
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { status: 'healthy', active_tasks: 0, max_concurrency: 1 });
+    const submit = () => request('/v1/tasks', { method: 'POST', body: JSON.stringify({ profile: 'reviewer', prompt: 'Run' }) });
+    const responses = await Promise.all([submit(), submit()]);
+    assert.deepEqual(responses.map(response => response.status).sort(), [202, 429]);
+    const denied = responses.find(response => response.status === 429);
+    assert.equal(denied.headers.get('retry-after'), '5');
+    const accepted = await responses.find(response => response.status === 202).json();
+    await writeFile(join(launches.get(accepted.id).protocolDir, 'result.json'), JSON.stringify({
+      status: 'paused', steps: 5, summary: 'Awaiting another segment', checkpoint_ref: 'checkpoint',
+      usage: { model_requests: 1, prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
+    }));
+    states.set(accepted.id, { status: 'exited', exitCode: 0 });
+    const task = await (await request('/v1/tasks/' + accepted.id)).json();
+    assert.equal(task.status, 'paused');
+    assert.equal(task.steps, 5);
+    assert.equal(task.summary, 'Awaiting another segment');
+    assert.equal(task.checkpoint_ref, 'checkpoint');
+    assert.equal(task.usage.total_tokens, 5);
+    assert.equal((await submit()).status, 202);
+  });
+}));
+
+test('restart reconciliation stops orphaned broker tasks and tracks legacy running containers', () => fixture(async options => {
+  const orphan = randomUUID();
+  const legacy = randomUUID();
+  const stopped = [];
+  const removed = [];
+  const store = async (id, usesBroker) => {
+    const directory = join(options.root, id);
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'state.json'), JSON.stringify({ usesBroker, record: {
+      id, profile: 'reviewer', status: 'running', created_at: new Date().toISOString(),
+    } }));
+  };
+  await store(orphan, true);
+  await store(legacy, false);
+  const jobs = new TaskJobs(options.root, options.profiles, {
+    async start() {}, async inspect() { return { status: 'running' }; },
+    async stop(id, seconds) { stopped.push([id, seconds]); }, async remove(id) { removed.push(id); },
+  });
+  try {
+    await jobs.reconcile();
+    const task = await jobs.get(orphan);
+    assert.equal(task.status, 'failed');
+    assert.equal(task.error_code, 'control_plane_restarted');
+    assert.equal(task.error, 'Control plane restarted while task broker was active');
+    assert.deepEqual(stopped, [[orphan, 5]]);
+    assert.deepEqual(removed, [orphan]);
+    assert.equal(jobs.activeCount(), 1);
+  } finally { await jobs.close(); }
+}));
+
+test('broker-backed submissions persist only a local grant and use authoritative broker usage', () => fixture(async options => {
+  const { openTaskBroker } = await import('../dist/task-api/broker.js');
+  const configPath = join(options.profiles, 'reviewer', 'agent-task.json');
+  await writeFile(configPath, JSON.stringify({ task: { tool_selection: { tool_ids: [] } } }));
+  await writeFile(join(options.profiles, 'reviewer.control.json'), JSON.stringify({ allow_model_override: true, image: 'private-image', resources: { memory: '3g', cpus: 1, pids_limit: 128, timeout_ms: 5000 } }));
+  let started;
+  let state = { status: 'running' };
+  let broker;
+  const jobs = new TaskJobs(options.root, options.profiles, {
+    async start(task) { started = task; }, async inspect() { return state; }, async remove() {},
+  }, {
+    brokerFactory: async args => {
+      broker = await openTaskBroker({ ...args, socketPath: process.platform === 'win32'
+        ? '\\\\.\\pipe\\diagent-' + randomUUID() : join(options.root, '..', 'model.sock') });
+      return broker;
+    },
+  });
+  try {
+    const task = await jobs.submit({ profile: 'reviewer', prompt: 'Run', files: {}, model: {
+      model: 'upstream', base_url: 'https://private-model/v1', api_key: 'override-secret',
+    } });
+    const config = await readFile(started.config, 'utf8');
+    const stored = await readFile(join(options.root, task.id, 'state.json'), 'utf8');
+    assert.doesNotMatch(config + stored, /override-secret|private-model/);
+    assert.equal(JSON.parse(config).models.models.override.api_key, broker.localGrant);
+    assert.equal(JSON.parse(stored).usesBroker, true);
+    assert.equal(started.networkEnabled, false);
+    assert.equal(started.image, 'private-image');
+    assert.deepEqual(started.resources, { memory: '3g', cpus: 1, pidsLimit: 128, timeoutMs: 5000 });
+    await writeFile(join(started.protocolDir, 'result.json'), JSON.stringify({ status: 'failed', error_code: 'model_failed',
+      steps: 2, summary: 'Upstream failed', usage: { model_requests: 99, prompt_tokens: 99, completion_tokens: 99, total_tokens: 198 } }));
+    state = { status: 'exited', exitCode: 0 };
+    const final = await jobs.get(task.id);
+    assert.equal(final.status, 'failed');
+    assert.equal(final.error_code, 'model_failed');
+    assert.deepEqual(final.usage, { model_requests: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+  } finally { await jobs.close(); }
+}));
+
+test('submission accepts a validated model alias or object and continues rejecting Docker options', () => fixture(async options => {
+  await callApi(options, { async start() {} }, async request => {
+    const submit = model => request('/v1/tasks', { method: 'POST', body: JSON.stringify({ profile: 'reviewer', prompt: 'Run', model }) });
+    assert.equal((await submit('../private')).status, 400);
+    assert.equal((await submit(null)).status, 400);
+    assert.equal((await submit({ model: 'upstream', base_url: 'https://model/v1', api_key: 'unsafe key' })).status, 400);
+    assert.equal((await submit('unknown-model')).status, 400);
+    assert.equal((await submit({ model: 'upstream', base_url: 'https://model/v1' })).status, 403);
+  });
+}));
+
+test('orphan stop failures retain the concurrency slot until cleanup succeeds', () => fixture(async options => {
+  const id = randomUUID();
+  const directory = join(options.root, id);
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'state.json'), JSON.stringify({ usesBroker: true,
+    record: { id, profile: 'reviewer', status: 'running', created_at: new Date().toISOString() } }));
+  let unavailable = true;
+  let removed = 0;
+  const jobs = new TaskJobs(options.root, options.profiles, {
+    async start() { assert.fail('A running orphan still occupies the only slot'); },
+    async inspect() { return { status: 'running' }; },
+    async stop() { if (unavailable) throw new Error('Docker temporarily unavailable'); },
+    async remove() { removed += 1; },
+  }, { maxConcurrency: 1 });
+  try {
+    await jobs.reconcile();
+    assert.equal(jobs.activeCount(), 1);
+    await assert.rejects(jobs.submit({ profile: 'reviewer', prompt: 'Run', files: {} }), { status: 429 });
+    unavailable = false;
+    await jobs.get(id);
+    assert.equal(jobs.activeCount(), 0);
+    assert.equal(removed, 1);
+  } finally { await jobs.close(); }
+}));
+
+test('the background sweep finalizes exited tasks without a polling caller', t => fixture(async options => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const removed = Promise.withResolvers();
+  let state = { status: 'running' };
+  const jobs = new TaskJobs(options.root, options.profiles, {
+    async start() {}, async inspect() { return state; }, async remove() { removed.resolve(); },
+  });
+  try {
+    const task = await jobs.submit({ profile: 'reviewer', prompt: 'Run', files: {} });
+    state = { status: 'exited', exitCode: 0 };
+    t.mock.timers.tick(2000);
+    await removed.promise;
+    assert.equal((await jobs.get(task.id)).status, 'completed');
+    assert.equal(jobs.activeCount(), 0);
+  } finally { await jobs.close(); }
+}));
+
+test('a container error code cannot retain a slot after the container disappears', () => fixture(async options => {
+  const id = randomUUID();
+  const directory = join(options.root, id);
+  await mkdir(join(directory, 'control'), { recursive: true });
+  await writeFile(join(directory, 'state.json'), JSON.stringify({ record: {
+    id, profile: 'reviewer', status: 'running', created_at: new Date().toISOString(),
+  } }));
+  await writeFile(join(directory, 'control', 'result.json'), '{"status":"failed","error_code":"control_plane_restarted"}');
+  const jobs = new TaskJobs(options.root, options.profiles, {
+    async start() {}, async inspect() { return undefined; }, async remove() {},
+  });
+  try {
+    await jobs.reconcile();
+    assert.equal((await jobs.get(id)).status, 'failed');
+    assert.equal(jobs.activeCount(), 0);
+  } finally { await jobs.close(); }
+}));
+
+test('disposing the HTTP server closes a live task broker after a valid model override', () => fixture(async options => {
+  const { openTaskBroker } = await import('../dist/task-api/broker.js');
+  await writeFile(join(options.profiles, 'reviewer.control.json'), '{"allow_model_override":true}');
+  let broker;
+  await callApi({ ...options, brokerFactory: async args => {
+    broker = await openTaskBroker({ ...args, socketPath: process.platform === 'win32'
+      ? '\\\\.\\pipe\\diagent-' + randomUUID() : join(process.cwd(), '.cache', 'socket-' + randomUUID().slice(0, 8)) });
+    return broker;
+  } }, { async start() {}, async inspect() { return { status: 'running' }; }, async remove() {} }, async request => {
+    const response = await request('/v1/tasks', { method: 'POST', body: JSON.stringify({ profile: 'reviewer', prompt: 'Run',
+      model: { model: 'upstream', base_url: 'https://model/v1', api_key: 'memory-only-secret' } }) });
+    assert.equal(response.status, 202, await response.clone().text());
+  });
+  await assert.rejects(new Promise((resolve, reject) => {
+    const connection = createConnection(broker.socketPath);
+    connection.once('connect', () => { connection.destroy(); resolve(); });
+    connection.once('error', reject);
+  }));
+}));
+
+for (const state of [undefined, { status: 'created' }, { status: 'dead', exitCode: 2 }, { status: 'exited', exitCode: 0 }]) {
+  test('reconcile finalizes persisted starting tasks: ' + JSON.stringify(state), () => fixture(async options => {
+    const id = randomUUID();
+    const directory = join(options.root, id);
+    await mkdir(join(directory, 'control'), { recursive: true });
+    await writeFile(join(directory, 'state.json'), JSON.stringify({ usesBroker: true, record: {
+      id, profile: 'reviewer', status: 'starting', created_at: new Date().toISOString(),
+    } }));
+    const jobs = new TaskJobs(options.root, options.profiles, {
+      async start() {}, async inspect() { return state; }, async remove() {},
+    });
+    try {
+      await jobs.reconcile();
+      const result = await jobs.get(id);
+      assert.equal(result.status, state?.status === 'exited' ? 'completed' : 'failed');
+      assert.equal(jobs.activeCount(), 0);
+    } finally { await jobs.close(); }
+  }));
+}
