@@ -1,4 +1,5 @@
 /** 校验外部任务输入与产物的相对路径。 */
+import type { TraceLevel } from '../task/trace.js';
 import { modelAliasPattern, parseModelOverride } from './models.js';
 /** 可作为 HTTP 响应公开的错误。消息只包含调用方可见的详情。 */
 export class TaskApiError extends Error {
@@ -24,7 +25,15 @@ export function isMissingPath(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
-export interface TaskInput {
+export interface TaskOverrides {
+  tool_ids?: string[];
+  recursion_limit?: number;
+  max_tool_rounds?: number;
+  timeout_ms?: number;
+  trace_level?: TraceLevel;
+  trace_stream_tokens?: boolean;
+}
+export interface TaskInput extends TaskOverrides {
   profile: string;
   prompt: string;
   files: Record<string, string>;
@@ -33,9 +42,32 @@ export interface TaskInput {
 
 /** 提取提交参数。输入文件只写入工作区根目录，非法输入返回 HTTP 400。 */
 export function parseTaskInput(data: unknown): TaskInput {
-  if (!isObject(data) || Object.keys(data).some(key => !['profile', 'prompt', 'files', 'model'].includes(key))) {
+  if (!isObject(data) || Object.keys(data).some(key => !['profile', 'prompt', 'files', 'model', 'tool_ids', 'recursion_limit', 'max_tool_rounds', 'timeout_ms', 'trace_level', 'trace_stream_tokens'].includes(key))) {
     throw new TaskApiError(400, 'Expected profile, prompt and optional files');
   }
+  const overrides: TaskOverrides = {};
+  if (data.tool_ids !== undefined) {
+    if (!Array.isArray(data.tool_ids) || data.tool_ids.length > 64
+        || data.tool_ids.some(id => typeof id !== 'string' || !id.trim() || id === 'office')
+        || new Set(data.tool_ids).size !== data.tool_ids.length) throw new TaskApiError(400, 'Invalid tool_ids');
+    overrides.tool_ids = [...data.tool_ids];
+  }
+  for (const key of ['recursion_limit', 'max_tool_rounds', 'timeout_ms'] as const) {
+    const value = data[key];
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || (value as number) < (key === 'timeout_ms' ? 1000 : 1)
+        || (key === 'timeout_ms' && (value as number) > 2_147_483_647)) throw new TaskApiError(400, 'Invalid ' + key);
+    overrides[key] = value as number;
+  }
+  if (data.trace_level !== undefined) {
+    if (typeof data.trace_level !== 'string' || !['off', 'standard', 'full'].includes(data.trace_level)) throw new TaskApiError(400, 'Invalid trace_level');
+    overrides.trace_level = data.trace_level as TraceLevel;
+  }
+  if (data.trace_stream_tokens !== undefined) {
+    if (typeof data.trace_stream_tokens !== 'boolean') throw new TaskApiError(400, 'Invalid trace_stream_tokens');
+    overrides.trace_stream_tokens = data.trace_stream_tokens;
+  }
+  if (overrides.trace_level === 'off' && overrides.trace_stream_tokens) throw new TaskApiError(400, 'Token trace requires an enabled trace level');
   const { profile, prompt, files = {} } = data;
   if (data.model !== undefined) {
     if (typeof data.model === 'string') {
@@ -60,5 +92,5 @@ export function parseTaskInput(data: unknown): TaskInput {
     names.add(folded);
     entries.push([name, content]);
   }
-  return { profile, prompt, files: Object.fromEntries(entries), ...(data.model === undefined ? {} : { model: data.model as string | Record<string, unknown> }) };
+  return { ...overrides, profile, prompt, files: Object.fromEntries(entries), ...(data.model === undefined ? {} : { model: data.model as string | Record<string, unknown> }) };
 }

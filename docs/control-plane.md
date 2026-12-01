@@ -29,8 +29,11 @@
 | 方法与路径 | 行为 |
 | --- | --- |
 | `GET /health` | 无需鉴权，返回 `200 {"status":"healthy","active_tasks":0,"max_concurrency":8}`。表示进程可响应，不代表 Docker 或模型服务可用。 |
-| `POST /v1/tasks` | 接受 UTF-8 JSON，最大 1 MiB。返回 `202`、TaskRecord 和 `Location: /v1/tasks/{id}`。每次提交产生新任务，不做幂等去重。 |
+| `POST /v1/tasks` | 接受 UTF-8 JSON（最大 1 MiB）或流式 `multipart/form-data`（默认总上限 100 MiB）。返回 `202`、TaskRecord 和 `Location: /v1/tasks/{id}`。每次提交产生新任务，不做幂等去重。 |
 | `GET /v1/tasks/{id}` | 刷新容器状态并返回 TaskRecord；Docker 查询临时失败返回 `503`，保留任务和并发槽位。 |
+| `DELETE /v1/tasks/{id}` | 幂等取消，返回 `200` 和 TaskRecord；所有终态原样返回。 |
+| `GET /v1/tasks/{id}/events?view=progress` | 实时 SSE 进度，支持游标重放与保活。`view=trace` 选择全树执行轨迹。 |
+| `GET /v1/tasks/{id}/trace` | 当前已落盘轨迹的 NDJSON 快照，可过滤和下载。 |
 | `GET /v1/tasks/{id}/artifacts` | 当前容器段结束后返回 `{"artifacts":[{"path":"run-task/result.txt","size":123}]}`；运行中返回 `409`。 |
 | `GET /v1/tasks/{id}/artifacts/{path}` | 下载产物，路径各段需 URL 编码。只允许 `output/run-*` 内普通单链接文件；符号链接、硬链接和路径越界返回 `404`。 |
 
@@ -70,6 +73,8 @@ TaskRecord 示例：
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "profile": "reviewer",
   "status": "completed",
+  "trace_level": "standard",
+  "trace_stream_tokens": false,
   "created_at": "2026-12-01T00:00:00.000Z",
   "finished_at": "2026-12-01T00:01:00.000Z",
   "exit_code": 0,
@@ -79,19 +84,107 @@ TaskRecord 示例：
 }
 ```
 
-`status` 可取 `starting`、`running`、`paused`、`completed`、`failed`、`cancelled`。后四项为当前容器段终态；当前 API 不提供取消或恢复端点。`finished_at`、`exit_code`、`steps`、`summary`、`error_code`、`error`、`checkpoint_ref` 和 `usage` 按实际可用信息返回。`error_code` 是执行器或控制平面的稳定失败标识，`error` 是可读说明。`summary` 最多 4096 字符。检查点引用仅保存，不在此入口自动续跑。
+`status` 可取 `starting`、`running`、`paused`、`completed`、`failed`、`cancelled`。后四项为当前容器段终态，均可列出及下载已生成的部分产物。当前 API 不提供恢复端点。`trace_level`、`trace_stream_tokens` 返回生效的轨迹设置；升级前已有记录省略时视为关闭。`finished_at`、`exit_code`、`steps`、`summary`、`error_code`、`error`、`checkpoint_ref` 和 `usage` 按实际可用信息返回。`error_code` 是执行器或控制平面的稳定失败标识，`error` 是可读说明。`summary` 最多 4096 字符。检查点引用仅保存，不在此入口自动续跑。
 
 | HTTP 状态 | 含义 |
 | --- | --- |
-| `400` | 非法 JSON、模型字段、未知字段、模型别名或输入文件 |
+| `400` | 非法 JSON/multipart、未知字段、模型别名、输入文件、覆盖类型、轨迹组合、SSE view 或游标 |
 | `401` | 缺少或错误的 API token |
-| `403` | profile 禁止模型覆盖，或请求别名不在允许列表 |
+| `403` | 请求模型、工具、预算、超时或轨迹设置超过 profile 授权 |
 | `404` | profile、任务、产物或路由不存在 |
-| `409` | 当前任务段尚未结束，不能读取产物 |
-| `413` | 提交超过 1 MiB |
+| `409` | 当前任务段尚未结束不能读取产物，或请求关闭的轨迹（`Trace is disabled for this task`） |
+| `413` | JSON/payload 超过 1 MiB 或 multipart 总字节超过配置上限（`Task upload exceeds configured size limit`） |
 | `429` | 并发已满，返回 `Retry-After: 5`；拒绝前会刷新活跃任务一次，不创建新工作区或容器 |
-| `500` | 部署模型、私有策略、资源、MCP 网络或 socket 配置错误 |
+| `500` | 部署模型、私有策略、资源、MCP 网络或 socket 配置错误，或协议文件安全校验失败 |
 | `503` | Docker 状态暂不可查询，或控制器正在关闭 |
+
+## 二进制上传
+
+`multipart/form-data; boundary=...` 接受带引号或不带引号的 boundary，使用 CRLF 分隔。必须且只能有一个无 filename 的 `payload` 字段，内容为 UTF-8 JSON，字段与 JSON 提交完全相同，最大 1 MiB。文件字段名为 `file` 或 `files`，可重复，最多 64 个。文件直接流式写入私有暂存目录，通过校验后重命名到任务工作区，不对二进制内容做 UTF-8 转换。总请求默认限制 100 MiB，可通过 `DIAGENT_TASK_MAX_UPLOAD_BYTES` 或嵌入选项 `TaskApiOptions.maxUploadBytes` 调整；不受 JSON 提交 1 MiB 限制。
+
+```sh
+curl -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  -F 'payload={"profile":"reviewer","prompt":"评阅 report.pdf","trace_stream_tokens":true}' \
+  -F 'file=@report.pdf' http://127.0.0.1:8001/v1/tasks
+```
+
+文件名严格匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`，还须满足跨平台单路径段约束：禁止目录、尾部点/空格、Windows 设备名及 `output` 保留名。multipart 文件彼此及其与 JSON `files` 之间禁止大小写不敏感的重名。未知字段、重复 payload、非法 UTF-8/JSON、缺失结束边界返回 `400`；单 part 头部上限 16 KiB。所有解析、策略、容量和启动失败均清理暂存文件；鉴权先于解析，不为无授权请求创建暂存目录。
+
+## 请求覆盖与授权上限
+
+以下字段可同时用于 JSON 提交和 multipart 的 payload。未知字段仍返回 `400`。
+
+| 字段 | 类型、缺省及边界 |
+| --- | --- |
+| `tool_ids` | 最多 64 个唯一非空字符串，可为空数组。请求只能选择 profile 授予工具的子集，永久拒绝 `office`。 |
+| `recursion_limit` | 正安全整数；上限为 `min(control.max_recursion_limit, task.recursion_limit ?? 100)`，没有私有上限时使用任务上限或 100。 |
+| `max_tool_rounds` | 正安全整数；私有策略与任务模板设置上限时取较小值，两者均未设置时可由请求给定。 |
+| `timeout_ms` | 安全整数 1000–2147483647；上限依次取 `control.resources.timeout_ms`、部署默认超时、1800000。 |
+| `trace_level` | `off` / `standard` / `full`；生效值依次取请求、`default_trace_level`、`standard`，不得超过 `max_trace_level`。 |
+| `trace_stream_tokens` | boolean；生效值依次取请求、`default_trace_stream_tokens`、`false`，开启要求 `allow_trace_stream_tokens !== false`。 |
+
+profile 配置了 `task.tool_selection.tool_ids` 时，请求名单必须是其子集。省略工具选择的开放模板，只能由请求选择 `shell`、`read`、`read_image`、`glob`、`grep`、`write`、`edit`、`skill`、`mcp`；选择 `skill` 须有非空 `skill_names`，选择 `mcp` 须有 `mcp_config_path`。请求收窄掉根 Agent 的 MCP 时不装配根 MCP；只有实际获准使用 MCP 的父/子角色含非空服务器配置才开启容器网络。请求不会扩大子 Agent 的工具授权。
+
+私有策略的 `max_trace_level` 默认 `full`，`default_trace_level` 默认 `standard`，`allow_trace_stream_tokens` 默认 `true`，`default_trace_stream_tokens` 默认 `false`；`max_recursion_limit`、`max_tool_rounds` 可省略，提供时必须为正安全整数。默认 trace 等级高于最大等级、非法字段或类型均返回 `500`。默认开启 Token 仍受请求生效值与 allow 策略约束：禁止开启时返回 `403`，请求显式关闭可通过；生效等级为 off 时自动关闭继承的 Token 流。私有预算上限也约束未提供覆盖的执行配置。
+
+类型合法但超过授权上限返回 `403`；类型错误返回 `400`。显式 `trace_stream_tokens: true` 与生效 `trace_level: off` 组合返回 `400`。请求仅把等级设为 `off` 时，即使 profile 默认开启 Token，也会自动关闭 Token 流。
+
+## 执行轨迹与实时事件
+
+`events.ndjson` 保留原有 v1 进度协议，仍只观察根会话的 `started`、`step_started`、`tool_started`、`tool_finished`、`finished`，字段不变。`trace.ndjson` 是独立文件，非 off 时在协议打开阶段创建。`standard` 和 `full` 均记录根与全部子 Agent 的步骤、助手结果及工具结果；`trace_stream_tokens: true` 额外装配全局 DSH 流插件，实时记录文本与推理增量。它不拦截模型请求重试，失败尝试和后续重试都可见，增量不能直接视为最终回答；应结合 `assistant_attempt`、`assistant_message`、`turn_ended` 判断。
+
+每行结构为：
+
+```json
+{"version":1,"seq":1,"at":1733000000000,"session_id":"会话UUID","is_root":true,"type":"started","data":{"trace_level":"standard","stream_tokens":false}}
+```
+
+`seq` 是同一 trace 文件内跨会话连续递增的整数；`at` 是 Unix 毫秒时间。`session_id` 标识产生事件的 DSH 会话，`is_root` 区分根与子会话。开始/结束记录使用根会话 ID。运行时投影如下：
+
+| type | data 与行为 |
+| --- | --- |
+| `started` | `trace_level, stream_tokens` |
+| `turn_started` | `turn` |
+| `turn_ended` | `turn, reason`，reason 保留 DSH 的结束原因对象 |
+| `step_started` / `step_finished` | `turn, step` |
+| `assistant_delta` | `kind: text或reasoning, text`，仅开启 Token 流时，忽略空增量 |
+| `assistant_message` | `turn, step, text, reasoning, tool_calls: [{id,name,arguments}]`，可带 `usage, interrupted`；full 另含原始 `stream`，standard 不含 |
+| `assistant_attempt` | `turn, step, chunks_count`，没有形成正式消息的失败/重试尝试；full 另含 `stream` |
+| `tool_call` | `turn, step, call_id, tool, arguments`，参数保留模型的原始 JSON 字符串 |
+| `tool_result` | `turn, step, call_id, success, output`，output 保留内容块；有匹配调用时带 `tool, duration_ms`；可带 `error`；仅 full 带 `meta` |
+| `user_message` | DSH 用户消息数据；standard 中字符串受预览截断约束 |
+| `system_message` | DSH 系统消息数据，仅 full 记录 |
+| `finished` | `status, steps`，失败时带 `error_code` |
+| `trace_truncated` | `reason: size_limit`；只出现一次，此后不再追加 trace，执行和进度协议继续 |
+
+所有字符串先将非空且不等于 `not-needed` 的 `config.model.apiKey` 替换为 `[redacted]`，再截断。standard 单字符串最多保留 16 Ki 字符，full 最多 256 Ki 字符，超过后加 `\n...[truncated]`；这是字符限制，文件限制按 UTF-8 字节计算。standard 总文件上限 64 MiB，full 上限 128 MiB，预留最终截断标记空间。系统提示只在 full 出现，工具元数据同理。脱敏只保证精确匹配的当前模型凭据，不保证任意业务数据或其他凭据自动脱敏；开启 full 或推理增量时应按敏感任务数据管理轨迹访问与保留。
+
+### SSE
+
+`GET /v1/tasks/{id}/events` 的 `view` 为 `progress`（默认）或 `trace`，其他值返回 `400`。`after_seq` 为可选非负安全整数，默认 0；`Last-Event-ID` 也接受该格式，同时提供时取最大值。非法游标返回 `400`。只发送 `seq` 大于游标的完整有效 JSON 行，不发送未换行的半行；文件尚未创建时继续等待。响应头为：
+
+```text
+Content-Type: text/event-stream; charset=utf-8
+Cache-Control: no-store
+Connection: keep-alive
+X-Accel-Buffering: no
+```
+
+事件格式为 `id: <seq>\nevent: <type>\ndata: <原始NDJSON行>\n\n`。目录监听结合 200ms 轮询追踪追加；约每 500ms 刷新任务状态。独立心跳默认每 15 秒发送 `: keepalive\n\n`，不被慢 Docker 查询阻断；输出拥塞时等待客户端消费，不堆积心跳。嵌入调用者可通过正安全整数 `TaskApiOptions.sseKeepaliveMs` 调整测试间隔，无对应 CLI 环境变量。
+
+发现任务终态后最后排空文件，再关闭 SSE。没有观察到 `finished` 时发送无 ID 的 `task_end`，data 为 `{status,error_code?,exit_code?}`，覆盖取消、启动失败、执行器退出而未写终帧或轨迹达到容量上限等情况。本连接已发送 `finished` 时不会再合成终帧；若游标跳过了该记录，则发送 `task_end` 告知终态。客户端断开、响应关闭和控制器关闭均立即清理 watcher 与计时器。未找到任务返回 `404`；选择关闭的 trace 返回 `409`。响应开始后的读取错误会关闭连接，调用者可以持游标重新连接。
+
+### NDJSON 快照
+
+`GET /v1/tasks/{id}/trace?after_seq=0&download=true` 返回 `application/x-ndjson; charset=utf-8`，只包含 `seq > after_seq` 的完整有效记录，不等待后续追加。`after_seq` 同 SSE 的校验。`download=1` 或 `download=true` 设置 `Content-Disposition: attachment; filename="trace-<id>.ndjson"`。启动中尚无文件时返回 `200` 空体；关闭的 trace 返回 `409`。轨迹及进度文件必须是普通单链接文件，符号链接、硬链接、非普通文件或读取时被替换的文件拒绝：响应头发送前发现时返回 `500`，已开始响应则关闭连接；写入协议的容器仍属于部署信任域。
+
+## 取消与部分产物
+
+`DELETE /v1/tasks/{id}` 需要相同 Bearer 鉴权，非法 UUID 或不存在任务返回 `404`。取消与同任务状态刷新串行，等待正在启动的容器完成启动处理，防止停止先于启动；前序状态查询失败不阻断取消。
+
+对 starting/running 任务，控制器立即撤销 broker grant、抓取 usage 并关闭 broker，然后原子写入 `status: cancelled`、`finished_at`、`error_code: cancelled`、`error: Task cancelled by caller`，同时持久化 `cleanupPending` 和 `stopPending`。接着调用 `docker stop -t 5` 与 `docker rm`。停止失败仍返回已取消记录，保留槽位并由查询、后台扫描或重启对账重试；停止成功立即释放槽位，即使移除失败仍可接收新任务。取消后的 broker 不再接受推理请求。
+
+所有终态（completed/failed/paused/cancelled）重复取消均返回原 TaskRecord，HTTP 200，不重复停止容器。取消不删除工作区；所有终态均可通过 artifacts 接口读取已生成的普通文件。模型 usage 仍优先使用 broker 统计。取消状态不会被容器随后写入的 result.json 覆盖。
 
 ## 控制平面环境变量
 
@@ -107,6 +200,7 @@ TaskRecord 示例：
 | `DIAGENT_TASK_IMAGE` | 必填，本机已有的镜像名或 digest；禁止空值、空白及以 `-` 开头 |
 | `DIAGENT_TASK_DOCKER_NETWORK` | 无默认值，仅非空 MCP 任务需要 |
 | `DIAGENT_MODELS_CONFIG_PATH` | 可选，JSON/YAML 部署模型池路径 |
+| `DIAGENT_TASK_MAX_UPLOAD_BYTES` | `104857600`（100 MiB），正安全整数，限制整个 multipart 请求，包含头部和分隔符 |
 | `DIAGENT_TASK_MAX_CONCURRENCY` | `8`，正安全整数；包含启动中和运行中任务，以及未停止成功的孤儿容器 |
 | `DIAGENT_TASK_DEFAULT_MEMORY` | `2g`，正数字，可带 `k/m/g` 后缀，不区分大小写 |
 | `DIAGENT_TASK_DEFAULT_CPUS` | `2`，有限数且 `0 < cpus <= 128` |
@@ -124,7 +218,14 @@ DIAGENT_TASK_PROTOCOL_DIR=/run/diagent/protocol
 DIAGENT_TASK_MODEL_SOCKET=/run/diagent/protocol/model.sock
 ```
 
-最后一个变量仅在启用 broker 时设置。没有向容器注入宿主环境变量或上游 API key 的入口。
+`DIAGENT_TASK_MODEL_SOCKET` 仅在启用 broker 时设置。控制平面还注入：
+
+| 容器变量 | 含义 |
+| --- | --- |
+| `DIAGENT_TASK_TRACE_LEVEL` | `off` / `standard` / `full`；控制平面默认 `standard`，独立直接运行容器未设置时为 `off` |
+| `DIAGENT_TASK_TRACE_STREAM_TOKENS` | `true` / `false`；默认 `false`，开启时要求 trace level 非 `off` |
+
+这两个变量的非法值抛 `TaskConfigError`，任务失败码为 `invalid_config`。没有向容器注入宿主环境变量或上游 API key 的入口。
 
 ## 部署模型池
 
@@ -179,6 +280,12 @@ profiles/
   "default_model": "review-model",
   "allowed_models": ["review-model", "local-model"],
   "allow_model_override": false,
+  "max_trace_level": "full",
+  "default_trace_level": "standard",
+  "allow_trace_stream_tokens": true,
+  "default_trace_stream_tokens": false,
+  "max_recursion_limit": 100,
+  "max_tool_rounds": 20,
   "resources": { "memory": "2g", "cpus": 2, "pids_limit": 256, "timeout_ms": 1800000 }
 }
 ```
@@ -221,7 +328,7 @@ broker 只接受经过本地授权的 `POST /v1/chat/completions`，其他路由
 
 ```text
 npm run build
-node --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs
+npm run test:task-api
 npm run test:task
 npm test
 ```

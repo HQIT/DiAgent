@@ -2,6 +2,8 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isStreamableHttpTransport } from '../task/config.js';
+import type { TraceLevel } from '../task/trace.js';
+import type { TaskOverrides } from './inputs.js';
 import { isMissingPath, isObject, isPathSegment, TaskApiError } from './inputs.js';
 import { randomUUID } from 'node:crypto';
 import { validateTaskImage, validateTaskResources } from './docker.js';
@@ -15,6 +17,12 @@ export interface ProfileResources {
 }
 
 interface ProfileControl {
+  max_trace_level?: TraceLevel;
+  default_trace_level?: TraceLevel;
+  allow_trace_stream_tokens?: boolean;
+  default_trace_stream_tokens?: boolean;
+  max_recursion_limit?: number;
+  max_tool_rounds?: number;
   image?: string;
   default_model?: string;
   allowed_models?: string[];
@@ -29,6 +37,8 @@ export interface LoadedTaskProfile {
   resources?: ProfileResources;
   hasMcpServers: boolean;
   usesBroker: boolean;
+  traceLevel: TraceLevel;
+  traceStreamTokens: boolean;
 }
 
 async function readControl(profile: string): Promise<ProfileControl> {
@@ -48,7 +58,7 @@ async function readControl(profile: string): Promise<ProfileControl> {
     throw new TaskApiError(500, 'Cannot read private profile policy');
   }
   const fail = () => { throw new TaskApiError(500, 'Invalid private profile policy'); };
-  if (!isObject(raw) || Object.keys(raw).some(key => !['image', 'default_model', 'allowed_models', 'allow_model_override', 'resources'].includes(key))) return fail();
+  if (!isObject(raw) || Object.keys(raw).some(key => !['image', 'default_model', 'allowed_models', 'allow_model_override', 'resources', 'max_trace_level', 'default_trace_level', 'allow_trace_stream_tokens', 'default_trace_stream_tokens', 'max_recursion_limit', 'max_tool_rounds'].includes(key))) return fail();
   if (raw.image !== undefined) validateTaskImage(raw.image);
   if (raw.default_model !== undefined && (typeof raw.default_model !== 'string' || !modelAliasPattern.test(raw.default_model))) return fail();
   if (raw.allowed_models !== undefined && (!Array.isArray(raw.allowed_models)
@@ -59,7 +69,18 @@ async function readControl(profile: string): Promise<ProfileControl> {
     const resources = raw.resources as ProfileResources;
     validateTaskResources({ memory: resources.memory, cpus: resources.cpus, pidsLimit: resources.pids_limit, timeoutMs: resources.timeout_ms });
   }
-  return raw as ProfileControl;
+  for (const key of ['max_trace_level', 'default_trace_level'] as const) {
+    if (raw[key] !== undefined && (typeof raw[key] !== 'string' || !['off', 'standard', 'full'].includes(raw[key]))) return fail();
+  }
+  for (const key of ['allow_trace_stream_tokens', 'default_trace_stream_tokens'] as const) {
+    if (raw[key] !== undefined && typeof raw[key] !== 'boolean') return fail();
+  }
+  for (const key of ['max_recursion_limit', 'max_tool_rounds'] as const) {
+    if (raw[key] !== undefined && (!Number.isSafeInteger(raw[key]) || (raw[key] as number) < 1)) return fail();
+  }
+  const result = raw as ProfileControl;
+  if (traceRank(result.default_trace_level ?? 'standard') > traceRank(result.max_trace_level ?? 'full')) return fail();
+  return result;
 }
 
 function profilePath(value: unknown): string {
@@ -112,13 +133,15 @@ async function subagentAssets(profile: string, subagents: unknown, network: { en
   return Promise.all(subagents.map(async role => ({
     ...role,
     ...(role.skills_dir == null ? {} : { skills_dir: '/profile/' + profilePath(role.skills_dir) }),
-    ...(role.mcp_config_path == null ? {} : { mcp_config_path: await mcpAssetPath(profile, role.mcp_config_path, network) }),
+    ...(role.mcp_config_path == null ? {} : { mcp_config_path: await mcpAssetPath(profile, isObject(role.tool_selection) && Array.isArray(role.tool_selection.tool_ids)
+      && !role.tool_selection.tool_ids.includes('mcp') ? undefined : role.mcp_config_path, network) }),
   })));
 }
 
 /** 模型和 MCP 使用部署网关。任务可读的配置和附件只包含非机密内容。 */
 export async function loadTaskProfile(profile: string, prompt: string, options: {
   modelPool?: ModelPool; model?: string | Record<string, unknown>; localGrant?: string;
+  overrides?: TaskOverrides; defaultTimeoutMs?: number;
 } = {}): Promise<LoadedTaskProfile> {
   const path = join(profile, 'agent-task.json');
   let template: unknown;
@@ -147,7 +170,8 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
     }
   }
 
-  const { task } = template;
+  const task = { ...template.task };
+  const trace = applyOverrides(task, control, options.overrides ?? {}, options.defaultTimeoutMs);
   const resolve = (alias: string, status: number): ResolvedUpstreamModel => {
     if (!options.modelPool?.has(alias)) throw new TaskApiError(status, 'Unknown model alias');
     return options.modelPool.resolve(alias);
@@ -198,7 +222,8 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
   }
   const skills = profilePath(task.skills_dir ?? 'skills');
   const network = { enabled: false };
-  const mcp = await mcpAssetPath(profile, task.mcp_config_path, network);
+  const mcp = await mcpAssetPath(profile, Array.isArray((task.tool_selection as { tool_ids?: unknown } | undefined)?.tool_ids)
+    && !(task.tool_selection as { tool_ids: string[] }).tool_ids.includes('mcp') ? undefined : task.mcp_config_path, network);
   const subagents = task.subagents == null ? undefined : await subagentAssets(profile, task.subagents, network);
   for (const role of subagents ?? []) {
     if (role.model !== undefined) role.model = alias;
@@ -210,7 +235,7 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
   }
 
   return {
-    upstreamModel, usesBroker: !!upstreamModel, image: control.image, resources: control.resources, hasMcpServers: network.enabled,
+    ...trace, upstreamModel, usesBroker: !!upstreamModel, image: control.image, resources: { ...control.resources, ...(options.overrides?.timeout_ms === undefined ? {} : { timeout_ms: options.overrides.timeout_ms }) }, hasMcpServers: network.enabled,
     taskConfig: { models, task: {
       ...task, task: prompt, workspace: '/workspace',
       ...(task.model === undefined ? {} : { model: alias }),
@@ -219,4 +244,41 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
       ...(subagents ? { subagents } : {}),
     } },
   };
+}
+
+const traceRank = (level: TraceLevel): number => ['off', 'standard', 'full'].indexOf(level);
+
+/** 仅在部署授权内收窄任务；配置上限错误属于部署错误。 */
+function applyOverrides(task: Record<string, unknown>, control: ProfileControl, request: TaskOverrides, defaultTimeoutMs?: number) {
+  const denied = (field: string): never => { throw new TaskApiError(403, field + ' exceeds profile policy'); };
+  if (request.tool_ids !== undefined) {
+    const selected = isObject(task.tool_selection) ? task.tool_selection.tool_ids : undefined;
+    if (selected !== undefined && (!Array.isArray(selected) || selected.some(id => typeof id !== 'string'))) throw new TaskApiError(500, 'Invalid deployed tool selection');
+    const allowed = Array.isArray(selected) ? selected : ['shell', 'read', 'read_image', 'glob', 'grep', 'write', 'edit', 'skill', 'mcp'];
+    if (request.tool_ids.some(id => id === 'office' || !allowed.includes(id)
+        || (id === 'skill' && (!Array.isArray(task.skill_names) || task.skill_names.length === 0))
+        || (id === 'mcp' && !task.mcp_config_path))) denied('tool_ids');
+    task.tool_selection = { tool_ids: [...request.tool_ids] };
+  }
+  for (const key of ['recursion_limit', 'max_tool_rounds'] as const) {
+    const configured = task[key];
+    if (configured !== undefined && (!Number.isSafeInteger(configured) || (configured as number) < 1)) throw new TaskApiError(500, 'Invalid deployed ' + key);
+    const policy = key === 'recursion_limit' ? control.max_recursion_limit : control.max_tool_rounds;
+    const cap = Math.min(policy ?? Infinity, (configured as number | undefined) ?? (key === 'recursion_limit' ? 100 : Infinity));
+    if (request[key] !== undefined) {
+      if (request[key]! > cap) denied(key);
+      task[key] = request[key];
+    } else if (cap !== Infinity && (configured !== undefined || policy !== undefined)) task[key] = cap;
+  }
+  const timeoutCap = control.resources?.timeout_ms ?? defaultTimeoutMs ?? 1_800_000;
+  if (request.timeout_ms !== undefined && request.timeout_ms > timeoutCap) denied('timeout_ms');
+  const traceLevel = request.trace_level ?? control.default_trace_level ?? 'standard';
+  if (traceRank(traceLevel) > traceRank(control.max_trace_level ?? 'full')) denied('trace_level');
+  let traceStreamTokens = request.trace_stream_tokens ?? control.default_trace_stream_tokens ?? false;
+  if (traceLevel === 'off') {
+    if (request.trace_stream_tokens === true) throw new TaskApiError(400, 'Token trace requires an enabled trace level');
+    traceStreamTokens = false;
+  }
+  if (traceStreamTokens && control.allow_trace_stream_tokens === false) denied('trace_stream_tokens');
+  return { traceLevel, traceStreamTokens };
 }

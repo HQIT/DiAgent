@@ -11,6 +11,8 @@ export interface TaskResourceLimits {
 }
 
 export interface TaskLaunch {
+  traceLevel?: import('../task/trace.js').TraceLevel;
+  traceStreamTokens?: boolean;
   id: string;
   workspace: string;
   profile: string;
@@ -94,6 +96,8 @@ export function buildDockerRunArgs(image: string, network: string | undefined, d
     '--env', 'TRIGGER_MODE=once',
     '--env', 'DIAGENT_ENABLE_DIOS_EVENTS=false',
     '--env', 'DIAGENT_TASK_PROTOCOL_DIR=/run/diagent/protocol',
+    ...(task.traceLevel === undefined ? [] : ['--env', 'DIAGENT_TASK_TRACE_LEVEL=' + task.traceLevel]),
+    ...(task.traceStreamTokens === undefined ? [] : ['--env', 'DIAGENT_TASK_TRACE_STREAM_TOKENS=' + task.traceStreamTokens]),
     ...(task.modelSocket ? ['--env', 'DIAGENT_TASK_MODEL_SOCKET=' + task.modelSocket] : []),
     ...(resources.timeoutMs ? ['--env', 'DIAGENT_TASK_TIMEOUT_MS=' + resources.timeoutMs] : []),
     '--network', task.networkEnabled ? network! : 'none',

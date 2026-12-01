@@ -6,6 +6,8 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import type { PersistentDshTurn } from '../dsh/task-runtime.js';
 import { taskWorkspaceTools, TaskConfigError, type TaskConfig } from './config.js';
 
+import { TaskTrace, traceSettings, type TraceEventInfo } from './trace.js';
+
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const toolCallId = /^[\w.:-]{1,128}$/;
 
@@ -15,6 +17,12 @@ type TaskStatus = 'completed' | 'failed' | 'paused';
 export class TaskResultProtocol {
   private seq = 0;
   private steps = 0;
+  private trace?: TaskTrace;
+  readonly traceSessionId = randomUUID();
+  traceStreamTokens = false;
+
+  /** 全会话树回调独立于仅根会话的进度回调。 */
+  observeTrace = async (info: TraceEventInfo): Promise<void> => { await this.trace?.observe(info); };
 
   private constructor(
     private readonly directory: string,
@@ -24,6 +32,7 @@ export class TaskResultProtocol {
   ) {}
 
   static async open(env: NodeJS.ProcessEnv, config: TaskConfig): Promise<TaskResultProtocol | undefined> {
+    const settings = traceSettings(env);
     const directory = env.DIAGENT_TASK_PROTOCOL_DIR;
     const resume = env.DIAGENT_TASK_RESUME_SESSION;
     const canPause = env.DIAGENT_TASK_PAUSE_ON_LIMIT === 'true';
@@ -59,6 +68,11 @@ export class TaskResultProtocol {
     await writeFile(join(directory, 'events.ndjson'), '');
     if (checkpoint) await rm(checkpoint.budgetMarker, { force: true });
     await protocol.writeEvent('started');
+    protocol.traceStreamTokens = settings.streamTokens;
+    if (settings.level !== 'off') {
+      protocol.trace = new TaskTrace(join(directory, 'trace.ndjson'), settings.level, config.model.apiKey);
+      await protocol.trace.open(checkpoint?.sessionId ?? protocol.traceSessionId, settings.streamTokens);
+    }
     return protocol;
   }
 
@@ -112,6 +126,7 @@ export class TaskResultProtocol {
     };
     await writeResultFile(this.directory, result);
     await this.writeEvent('finished', { status, error: errorCode });
+    await this.trace?.write(this.checkpoint?.sessionId ?? this.traceSessionId, true, 'finished', { status, error_code: errorCode, steps: result.steps });
   }
 }
 

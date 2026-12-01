@@ -177,6 +177,16 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 独立任务控制平面
 
+- [x] 本地实现与验收完成：二进制流式上传、受 profile 约束的请求覆盖、全会话树步骤与可选 Token 轨迹、可续传 SSE、轨迹下载及幂等取消。基线为 `2aade33`，原 v1 进度协议保持兼容；权威说明见 [控制平面](control-plane.md)。Linux Docker 联调由操作者执行。
+
+  2026-12-02 验收：上传、请求收窄、取消、SSE 回放、前驱查询失败与启动失败的取消竞态、慢 Docker 查询下的独立心跳、终帧游标及继承 Token 策略均有红绿证据。真实 DSH 根与具名子会话的文本、推理增量及步骤投影通过，原进度协议保持独立。代码与 HLD 两路评审发现的问题已修复并复核通过；继续共用 TaskDocker/TaskBroker I/O 边界，NdjsonTail 被 SSE 和快照复用，TaskTrace 只由结果协议调用，不增加 Repository、Strategy 或事件总线。权威文档和测试脚本已同步。末轮复核补齐游标跳过 finished 的合成终帧、已断连接不再建立监听，以及继承 Token 默认值的 400/403/自动关闭语义。
+
+  Windows / Node **24.22.1**：`npm.cmd run build` 零 TypeScript 错误；`npm.cmd run test:task-api` **154 项，153 通过、1 项 Unix 权限测试跳过**；最终 `npm.cmd run test:task` **264 项，257 通过、7 项平台跳过**；`npm.cmd test` **414 项，395 通过、19 项平台跳过**。全部 **0 失败、0 取消**。日志为 `.cache/control-plane-stage-api-final.log`、`.cache/control-plane-stage-task-final.log`、`.cache/control-plane-stage-full.log`。`git diff --check` 和 19 个改动文件中的调试输出/会话代号扫描通过，未增加 npm 依赖。
+
+  已验证：逐字节 multipart 分隔、二进制字节保真、碰撞/设备名/文件数/请求与 payload 大小限制、断流及 400/401/403/404/413/429/500 的暂存清理；真实 DSH 全树文本与推理流；标准/完整轨迹映射、字段截断与容量终止、凭据遮盖；SSE 半行/UTF-8/游标/慢查询保活/关闭；取消前撤销 broker、持久化 usage 与回收标记、启动竞争、停止失败持槽及移除失败释放槽；失败/暂停/取消的部分产物下载。
+
+  独立代码与 HLD 最终复核通过，无剩余阻塞。待父流程在真实 Linux Docker 运行二进制上传、步骤/Token Trace SSE、取消、实际 stop/rm 及重启恢复联调；Windows 平台跳过项也需在 Linux 复验。未执行部署、提交或推送。
+
 - [x] 本地实现与验收完成：部署模型池、私有 profile 策略、每任务模型 broker、协议目录、容器资源隔离、并发限制、健康检查和重启回收。权威说明见 [控制平面](control-plane.md)，README 只保留入口链接。
 - TDD 证据：模型解析和 broker 模块先因缺失导出失败；Docker 参数、无内联模型的 profile、公开健康检查与重启回收分别红绿验证。独立评审发现的孤儿停止失败提前释放槽位、子 Agent 模型未同步、容器自报错误码影响占槽、非法空 provider 均有红测与通过复验；启动落盘保护覆盖成功与失败路径。
 - 验收环境：Windows / Node **24.22.1**。`npm run build` 零 TypeScript 错误；`node --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs` **61 项，60 通过、1 项 Unix 权限测试跳过**；`npm run test:task` **171 项，164 通过、7 项平台跳过**；`npm test` **321 项，302 通过、19 项平台跳过**。所有命令均 **0 失败、0 取消**。日志位于 `.cache/control-plane-api-tests.log`、`.cache/control-plane-task-tests.log`、`.cache/control-plane-full-tests.log`。

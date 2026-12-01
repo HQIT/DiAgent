@@ -24,7 +24,7 @@ async function main(): Promise<void> {
   const logPath = join(runDirectory, config.logFile);
   const resultPath = join(runDirectory, config.resultFile);
   await writeFile(logPath, '[start] DSH task\n');
-  console.log('[start] DSH task output: ' + runDirectory);
+  process.stdout.write('[start] DSH task output: ' + runDirectory + '\n');
 
   const stop = new AbortController();
   const interrupt = () => stop.abort(new Error('Task interrupted'));
@@ -37,12 +37,13 @@ async function main(): Promise<void> {
     const result = await runDshTask(
       config, runDirectory, signal, message => events.push(message),
       protocol?.checkpoint, protocol && (event => protocol.observe(event)),
+      { traceStreamTokens: protocol?.traceStreamTokens, onTraceEvent: protocol?.observeTrace, sessionId: protocol?.traceSessionId },
     );
     signal.throwIfAborted();
     await writeFile(resultPath, result, 'utf8');
     await appendFile(logPath, [...events, '[complete] Task completed', ''].join('\n'));
     await protocol?.finish('completed', config, result);
-    console.log('[complete] ' + resultPath);
+    process.stdout.write('[complete] ' + resultPath + '\n');
   } catch (error) {
     if (protocol && !signal.aborted && error instanceof DshTurnError && error.reason === 'error'
         && await protocol.pausedAt(config.stepLimit)) {
