@@ -566,7 +566,7 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
         ['office_convert', 'office_recalculate', 'office_render', 'shell', 'skill']);
       assert.match(office.result, /python-pptx/);
       assert.match(office.result, /Test instructions/);
-      assert.match(office.result, /Task file tools only operate inside the workspace/);
+      assert.match(office.result, /Task file tools can only read inside the workspace or configured read-only roots/);
 
       const reviewer = {
         name: 'reviewer', description: 'Review the submitted artifact',
