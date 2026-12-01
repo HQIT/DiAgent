@@ -37,6 +37,9 @@ export interface TaskConfig {
   resultFile: string;
   logFile: string;
   stepLimit: number;
+  onStepLimit?: 'fail' | 'pause';
+  compaction?: { auto?: boolean; thresholdRatio?: number; headroomTokens?: number };
+  loopGuard?: { enabled?: boolean; warnThreshold?: number; blockThreshold?: number };
   maxToolRounds?: number;
   maxParallelToolCalls?: number;
   temperature?: number;
@@ -166,6 +169,51 @@ function positiveInteger(value: unknown, field: string): number {
     throw new TaskConfigError(field + ' must be a positive integer');
   }
   return value;
+}
+
+function parseCompaction(value: unknown): TaskConfig['compaction'] {
+  if (value === undefined) return undefined;
+  const row = object(value, 'task.compaction');
+  const { auto, threshold_ratio: thresholdRatio, headroom_tokens: headroomTokens } = row;
+  if (Object.keys(row).some(key => !['auto', 'threshold_ratio', 'headroom_tokens'].includes(key))) {
+    throw new TaskConfigError('task.compaction contains unsupported fields');
+  }
+  if (auto !== undefined && typeof auto !== 'boolean') {
+    throw new TaskConfigError('task.compaction.auto must be a boolean');
+  }
+  if (thresholdRatio !== undefined && (typeof thresholdRatio !== 'number'
+      || !Number.isFinite(thresholdRatio) || thresholdRatio < 0.1 || thresholdRatio > 0.98)) {
+    throw new TaskConfigError('task.compaction.threshold_ratio must be between 0.1 and 0.98');
+  }
+  if (headroomTokens !== undefined && (typeof headroomTokens !== 'number'
+      || !Number.isSafeInteger(headroomTokens) || headroomTokens < 0)) {
+    throw new TaskConfigError('task.compaction.headroom_tokens must be a nonnegative safe integer');
+  }
+  return { auto, thresholdRatio, headroomTokens };
+}
+
+function parseLoopGuard(value: unknown): TaskConfig['loopGuard'] {
+  if (value === undefined) return undefined;
+  const row = object(value, 'task.loop_guard');
+  const { enabled, warn_threshold: warnThreshold, block_threshold: blockThreshold } = row;
+  if (Object.keys(row).some(key => !['enabled', 'warn_threshold', 'block_threshold'].includes(key))) {
+    throw new TaskConfigError('task.loop_guard contains unsupported fields');
+  }
+  if (enabled !== undefined && typeof enabled !== 'boolean') {
+    throw new TaskConfigError('task.loop_guard.enabled must be a boolean');
+  }
+  if (warnThreshold !== undefined && (typeof warnThreshold !== 'number'
+      || !Number.isSafeInteger(warnThreshold) || warnThreshold < 2 || warnThreshold > 127)) {
+    throw new TaskConfigError('task.loop_guard.warn_threshold must be an integer between 2 and 127');
+  }
+  if (blockThreshold !== undefined && (typeof blockThreshold !== 'number'
+      || !Number.isSafeInteger(blockThreshold) || blockThreshold < 3 || blockThreshold > 128)) {
+    throw new TaskConfigError('task.loop_guard.block_threshold must be an integer between 3 and 128');
+  }
+  if ((warnThreshold ?? 3) >= (blockThreshold ?? 5)) {
+    throw new TaskConfigError('task.loop_guard.warn_threshold must be less than block_threshold');
+  }
+  return { enabled, warnThreshold, blockThreshold };
 }
 
 function stringList(value: unknown, field: string): string[] {
@@ -368,6 +416,10 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
   }
 
   const temperature = task.temperature;
+  const onStepLimit = task.on_step_limit;
+  if (onStepLimit !== undefined && onStepLimit !== 'fail' && onStepLimit !== 'pause') {
+    throw new TaskConfigError('task.on_step_limit must be fail or pause');
+  }
   const maxParallelToolCalls = task.max_parallel_tools == null ? undefined
     : positiveInteger(task.max_parallel_tools, 'task.max_parallel_tools');
   if (maxParallelToolCalls !== undefined && maxParallelToolCalls > 128) {
@@ -397,7 +449,10 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
     outputDir,
     resultFile,
     logFile,
-    stepLimit: positiveInteger(task.recursion_limit ?? 100, 'task.recursion_limit'),
+    stepLimit: positiveInteger(task.recursion_limit ?? 200, 'task.recursion_limit'),
+    onStepLimit,
+    compaction: parseCompaction(task.compaction),
+    loopGuard: parseLoopGuard(task.loop_guard),
     maxToolRounds: task.max_tool_rounds == null
       ? undefined : positiveInteger(task.max_tool_rounds, 'task.max_tool_rounds'),
     maxParallelToolCalls,

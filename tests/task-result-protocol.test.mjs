@@ -6,9 +6,28 @@ import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
-import { writeFailureResult } from '../dist/task/result-protocol.js';
+import { TaskResultProtocol, writeFailureResult } from '../dist/task/result-protocol.js';
 
 const exec = promisify(execFile);
+
+for (const surfaceOp of [undefined, 'append', { op: 'replace', startSeq: 17, endSeq: 17 }]) {
+  test(`tool results only report executions for surfaceOp=${JSON.stringify(surfaceOp)}`, async context => {
+    await mkdir(resolve('.cache'), { recursive: true });
+    const directory = await mkdtemp(resolve('.cache/protocol-events-'));
+    context.after(() => rm(directory, { recursive: true, force: true }));
+    const protocol = await TaskResultProtocol.open({ DIAGENT_TASK_PROTOCOL_DIR: directory }, {
+      workspace: directory, outputDir: join(directory, 'output'), subagents: [],
+    });
+    await protocol.observe({ type: 'tool/result', surfaceOp, data: {
+      message: { toolCallId: 'original-call', isError: false },
+    } });
+    const events = (await readFile(join(directory, 'events.ndjson'), 'utf8')).trim().split('\n').map(JSON.parse);
+    const finished = events.filter(event => event.type === 'tool_finished');
+    assert.deepEqual(finished.map(event => ({ call_id: event.call_id, success: event.success })),
+      typeof surfaceOp === 'object' ? [] : [{ call_id: 'original-call', success: true }]);
+    assert.equal(events.length, typeof surfaceOp === 'object' ? 1 : 2);
+  });
+}
 
 test('a config failure publishes a stable result code', async () => {
   const directory = await mkdtemp(resolve('.task-protocol-failure-'));
@@ -24,6 +43,46 @@ test('a config failure publishes a stable result code', async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('fail mode stops before a second upstream request and publishes step_limit', { timeout: 60_000 }, async context => {
+  await mkdir(resolve('.cache'), { recursive: true });
+  const directory = await mkdtemp(resolve('.cache/protocol-step-limit-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const workspace = join(directory, 'work');
+  const control = join(directory, 'control');
+  await mkdir(workspace);
+  await writeFile(join(workspace, 'input.txt'), 'fixture input');
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    requests.push(JSON.parse(raw));
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    response.write('data: ' + JSON.stringify({
+      id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture-model',
+      choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, type: 'function', id: 'read-input',
+        function: { name: 'read', arguments: JSON.stringify({ file_path: join(workspace, 'input.txt') }) },
+      }] }, finish_reason: 'tool_calls' }],
+    }) + '\n\n');
+    response.end('data: [DONE]\n\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  context.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const configPath = join(directory, 'task.json');
+  await writeFile(configPath, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
+    provider: 'openai', model: 'fixture-model', base_url: `http://127.0.0.1:${server.address().port}/v1`,
+  } } }, task: { task: 'Read input', workspace, recursion_limit: 1, on_step_limit: 'fail' } }));
+  await assert.rejects(exec(process.execPath, ['--disable-sigusr1', 'dist/task/main.js'], { timeout: 50_000, env: {
+    ...process.env, TASK_CONFIG: configPath, OUTPUT_DIR: join(workspace, 'output'), TRIGGER_MODE: 'once',
+    DIAGENT_TASK_PROTOCOL_DIR: control, DIAGENT_TASK_PAUSE_ON_LIMIT: 'true', DIAGENT_TASK_RESUME_SESSION: '',
+    DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_TIMEOUT_MS: '40000',
+    DIAGENT_TASK_MODEL_SOCKET: '', DIAGENT_TASK_MODEL_REFRESH_PATH: '',
+  } }), error => error.code === 1);
+  const result = JSON.parse(await readFile(join(control, 'result.json'), 'utf8'));
+  assert.equal(requests.length, 1);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error_code, 'step_limit');
 });
 
 test('pauses before a new model request and restores the completed shell result', {
