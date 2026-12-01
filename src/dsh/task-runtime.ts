@@ -86,6 +86,8 @@ export async function runDshTurn(
       dshBin,
       dshHome: home,
       profile: 'sdk',
+      // 初始化包含工具发现；整体截止和取消仍由调用方的 signal 控制。
+      initializeTimeoutMs: 30_000,
       patches: [patch],
       provider: 'diagent-model',
       model: config.model.name,

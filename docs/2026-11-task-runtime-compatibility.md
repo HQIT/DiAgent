@@ -2,6 +2,8 @@
 
 本文给其他以 DiAgent 为底座的调度器/镜像项目看，说明本轮 Task 运行时改动的兼容边界。
 
+2026-12 兼容性更新：内置 WASM `office` 授权已退场，Task 配置与独立 HTTP profile 均拒绝它。下文关于 Office 的授权条件仅为历史记录；原生 LibreOffice 业务镜像应分别授权 `skill`、`shell` 和文件工具。当前能力装配规则见 [README](../README.md#独立任务-http-接口)。
+
 ## 当前状态
 
 - 镜像只在本地构建，尚未推送任何 registry。

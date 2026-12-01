@@ -20,7 +20,7 @@
 
 ### 基础与两种默认配置
 
-目标装配顺序是 **基础 → 调用方式默认项 → 部署方或 DiOS 为本次运行授权的能力**。保留完整的 DSH 运行层。基础配置的业务工具列表默认为空，调用方式和授权决定具体工具。下表中的插件 ID 指向已有实现，Task 与 Chat 目前继续使用各自的兼容规则。
+目标装配顺序是 **基础 → 调用方式默认项 → 部署方或 DiOS 为本次运行授权的能力**。DSH 运行层按最小内核和授权能力包加载。基础配置的业务工具列表默认为空，调用方式和授权决定具体工具。下表中的插件 ID 指向已有实现，Task 与 Chat 目前继续使用各自的兼容规则。
 
 | 配置 | 加载的运行插件 | 入口职责与默认权限 |
 | --- | --- | --- |
@@ -28,14 +28,17 @@
 | 一次性任务默认 | 有工具轮次预算时追加 `diagent-tool-round-limit`。 | 入口准备工作区、产物目录，管理超时、日志和退出码。入口可以写日志和最终结果，Agent 写文件所需的工具与权限仍按本次授权配置。 |
 | 常驻对话默认 | 请求携带历史时追加 `diagent-chat-history`。纯文本 SSE 需要逐段输出时追加 `diagent-chat-stream`。 | HTTP 入口返回 JSON 或 SSE。带工具的运行通过事件映射输出工具进度。每轮单独解析模型、上下文和权限，容器可以复用。 |
 
+最小内核保留模型、会话、存储、沙箱、权限和执行基础设施，以及 `schedule`、`plugin-manager`、`config-editor`、`settings`、`commands`、`user-questions`、`workspace`、`time-context` 等管理服务；禁用桌面提示、遥测、Web/PTC/团队/目标/外部账号与内置 WASM Office 插件，具体禁用清单见 `src/dsh/profile.ts`。`system-prompt` 使用业务 persona，显式设置 `includeHarnessIdentity: false`。Task 省略工具名单时保留文件、Skills、泛化子 Agent 的兼容默认；其余请求按授权加载。内置 `office` 授权被拒绝，Office 业务迁往原生 LibreOffice 业务镜像。
+
 两个默认配置均可按授权追加以下能力。
 
 | 能力 | 插件或加载项 |
 | --- | --- |
-| 文件访问 | DSH 文件工具按读、写分别授权。工具列表和工作区权限都应匹配授权。 |
-| Skills | `skill-filesystem` 只发现本次获准的目录，并开放所需的 Skill 工具。 |
+| 文件访问 | `tool-fs`、`tool-fs-search`、`tool-working-directory` 在 Task 主 Agent 或具名子 Agent 获准 `read/write/edit` 时加载。Chat 不加载。 |
+| Skills | `skill`、`skill-filesystem`、`tool-skill` 按主 Agent 或具名子 Agent 的 `skill` 授权加载。禁用时省略文件系统配置行。 |
 | MCP | `@deepseek-ai/dsh-mcp-client` 接指定服务。工具范围由 MCP 网关或本地工具白名单限制。 |
-| Shell | `bash-sandbox`、`tool-bash` 和旧接口适配 `diagent-legacy-shell`。 |
+| Shell | 获准时加载 `bash-sandbox`、`tool-bash`、`tool-jobs` 和旧接口适配 `diagent-legacy-shell`。 |
+| 子 Agent | 具名配置加载 `subagent`、`subagent-spawn-in-process`、`tool-subagent-control`，通过 `delegate_<name>` 调用，关闭泛化 `tool-subagent`。Chat 和显式无子 Agent 的 Task 关闭整个能力包。 |
 | 业务事件 | `diagent-publish-event`，附带本次允许的事件发布凭据。 |
 
 初期由 DiAgent 内置这两套默认配置。受管 Chat、常驻 A2A 和一次性 Task 从 DiOS 的 `capabilities.diagent_tools` 取得名单，映射到各入口的 `tool_selection.tool_ids`。一次性 Task 可显式选择 Skills、MCP 和事件发布，模型代理与刷新均开启时也可选择 Shell 和文件工具。MCP 继续由 E2AG 签发单任务授权。省略字段沿用各入口的兼容默认值，显式空名单只做问答。DiOS 按对话轮次和任务终态撤销模型授权。开启 Task 刷新后，由独立 UID 的本地推理代理在访问令牌过期时向 DiOS 换发，DiOS 继续使用任务原有的模型绑定、调用额度和绝对截止。可复用业务配置的新增、保存和分配由后续 DiOS 实现。

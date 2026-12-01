@@ -2,27 +2,28 @@
 import { lstat, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isStreamableHttpTransport, TaskConfigError, type TaskConfig } from '../task/config.js';
+import { isStreamableHttpTransport, TaskConfigError, taskFileTools, type TaskConfig } from '../task/config.js';
 import type { ChatHistoryMessage } from './plugins/chat-history.js';
 
 const sharedDisabled = [
-  'session-log-deepseek', 'session-telemetry-otel', 'plugin-package-inventory-deepseek',
+  'session-log-deepseek', 'session-telemetry-otel', 'plugin-package-inventory-deepseek', 'otel',
+  'present', 'deliverable-file-references', 'file-reference-local', 'connection', 'file-upload',
+  'plan-mode', 'tool-ask-user', 'agent-instructions', 'office-kit', 'tool-office', 'skill-office',
+  'tool-web', 'web', 'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http',
+  'ptc-runtime', 'workflow-ptc', 'tool-workflow', 'tool-executor-ptc', 'agent-team', 'tool-agent-team',
+  'subagent-fork-in-process', 'tool-subagent-fork', 'goal', 'goal-round-driver', 'command-goal',
+  'tool-goal', 'tool-plugin-manager', 'tool-schedule', 'deepseek-account', 'llm-deepseek', 'llm-deepseek-account',
 ];
-const taskDisabled = [
-  'tool-web', 'tool-plugin-manager', 'tool-schedule', 'tool-ask-user', 'tool-goal',
-  'agent-instructions', 'present', 'deliverable-file-references',
-];
-const officePlugins = ['tool-office', 'skill-office'];
-const officeOperationTools = ['office_convert', 'office_render', 'office_recalculate'];
-const taskSubagentDisabled = ['tool-subagent', 'tool-subagent-fork', 'tool-agent-team'];
 
 interface ProfileSettings {
   model: TaskConfig['model'];
   personaPrefix: string;
   skillRoots: readonly string[];
   hasShell: boolean;
-  hasOffice?: boolean;
+  hasFiles?: boolean;
+  hasSkills?: boolean;
   hasNamedSubagents?: boolean;
+  hasLegacySubagents?: boolean;
   hasSubagentMcp?: boolean;
   maxParallelToolCalls?: number;
 }
@@ -60,20 +61,25 @@ async function writeProfile(
     ...(settings.maxParallelToolCalls === undefined ? [] : [{ id: 'agent-loop', config: {
       agents: [], maxParallelToolCalls: settings.maxParallelToolCalls,
     } }]),
-    { id: 'system-prompt', config: { personaPrefix, ...(entry === 'task' ? { includeHarnessIdentity: false } : {}) } },
-    { id: 'skill-filesystem', config: { includeDefaultRoots: false, customSkillDirs: skillRoots, watch: false } },
+    { id: 'system-prompt', config: { personaPrefix, includeHarnessIdentity: false } },
+    ...(settings.hasSkills ? [{ id: 'skill-filesystem', config: {
+      includeDefaultRoots: false, customSkillDirs: skillRoots, watch: false,
+    } }] : []),
     ...(hasShell ? [
       { id: 'bash-sandbox', config: { maxTimeoutMs: 1_800_000 } },
       // 旧 shell 超时必须终止命令，底层 Bash 工具不能转入后台。
       { id: 'tool-bash', config: { promoteOnTimeout: false } },
     ] : []),
   ];
-  const disabled = (entry === 'task'
-    ? [...sharedDisabled, ...taskDisabled, ...(settings.hasOffice ? [] : officePlugins),
-      ...(settings.hasNamedSubagents ? taskSubagentDisabled : []),
-      ...(settings.hasSubagentMcp ? ['mcp-resources'] : [])]
-    : sharedDisabled)
-    .map(id => ({ id, disabled: true }));
+  const disabled = [
+    ...sharedDisabled,
+    ...(!settings.hasFiles ? ['tool-fs', 'tool-fs-search', 'tool-working-directory'] : []),
+    ...(!hasShell ? ['bash-sandbox', 'tool-bash', 'tool-jobs'] : []),
+    ...(!settings.hasSkills ? ['skill', 'skill-filesystem', 'tool-skill'] : []),
+    ...(settings.hasNamedSubagents ? ['tool-subagent'] : settings.hasLegacySubagents ? []
+      : ['subagent', 'subagent-spawn-in-process', 'tool-subagent', 'tool-subagent-control']),
+    ...(settings.hasSubagentMcp ? ['mcp-resources'] : []),
+  ].map(id => ({ id, disabled: true }));
   const rows = entry === 'task' ? [...disabled, ...sharedRows, modelRow] : [modelRow, ...sharedRows, ...disabled];
   const file = join(home, entry + '.cordis.yml');
   // JSON 是 YAML 的子集，序列化可保留路径、提示词等字段里的换行和引号。
@@ -247,12 +253,15 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
   }));
   // DSH 在原生 Windows 上提供 PowerShell，Linux 镜像才是本工具的交付环境。
   const hasShell = process.platform === 'linux' && (config.toolIds === undefined || config.toolIds.includes('shell'));
-  const hasExplicitOffice = config.toolIds?.includes('office') === true;
   if (hasShell) plugins.push(localPlugin('legacy-shell', config.toolIds && { bashDelegationOnly: true }));
-  plugins.push(localPlugin('task-file-scope', {
-    workspace: config.workspace, officeTools: officeOperationTools,
-    readOnlyRoots: [...new Set([...authorizedSkillReadRoots, ...(config.extraSkillRoots ?? []), ...(config.readOnlyPaths ?? [])])],
-  }));
+  const hasFiles = config.toolIds === undefined || config.toolIds.some(id => taskFileTools.includes(id))
+    || config.subagents.some(role => role.toolIds.some(id => taskFileTools.includes(id)));
+  if (hasFiles) {
+    plugins.push(localPlugin('task-file-scope', {
+      workspace: config.workspace,
+      readOnlyRoots: [...new Set([...authorizedSkillReadRoots, ...(config.extraSkillRoots ?? []), ...(config.readOnlyPaths ?? [])])],
+    }));
+  }
   plugins.push(localPlugin('model-request', {
     temperature: config.temperature,
     ...(budgetMarker ? { stepLimit: config.stepLimit, budgetMarker } : {}),
@@ -284,9 +293,8 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
     }));
   }
   if (config.toolIds !== undefined || namedSubagents) {
-    const taskToolIds = config.toolIds?.flatMap(id => id === 'office' ? ['skill', ...officeOperationTools] : [id]);
     plugins.push(localPlugin('tool-selection', {
-      toolIds: taskToolIds && [...new Set([...taskToolIds, ...(selectedMcpTools ?? []), ...(namedSubagents?.tools ?? [])])],
+      toolIds: config.toolIds && [...new Set([...config.toolIds, ...(selectedMcpTools ?? []), ...(namedSubagents?.tools ?? [])])],
       mcpServerNames: selectedMcpTools === undefined ? mcpPlugins.map(plugin => plugin.config.serverName) : [],
       subagentTools: namedSubagents?.toolIdsByPreset,
     }));
@@ -302,8 +310,10 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
   }
   return writeProfile(home, 'task', {
     model: config.model, skillRoots: namedSubagents ? [] : skillRoots, hasShell, hasNamedSubagents: Boolean(namedSubagents),
-    // DSH 的 Office Skill 由全局 provider 注册。具名子 Agent 只读取按角色分配的 Skills。
-    hasOffice: !namedSubagents && (config.toolIds === undefined || hasExplicitOffice),
+    hasLegacySubagents: config.toolIds === undefined && !namedSubagents,
+    hasFiles,
+    hasSkills: config.toolIds === undefined || config.toolIds.includes('skill')
+      || config.subagents.some(role => role.toolIds.includes('skill')),
     // 子角色只订阅 MCP 工具。资源读取工具会绕过全局名单并注册到该会话。
     hasSubagentMcp: config.subagents.some(role => role.toolIds.includes('mcp')),
     personaPrefix: namedSubagents?.personaPrefix ?? personaPrefix,
@@ -314,7 +324,8 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
 /** 用已校验的模型路由、工具选择与会话历史生成一轮 Chat 的私有 DSH 补丁。 */
 export async function writeChatProfile(config: ChatProfileConfig, home: string): Promise<string> {
   const { model, personaPrefix, temperature, toolIds, mcpPlugins, mcpToolIds, history, streamText, stepLimit, maxToolRounds } = config;
-  const skillRoots = await selectedSkillRoots(config.skillsDir, config.skillNames, home);
+  const hasSkills = toolIds.includes('skill');
+  const skillRoots = hasSkills ? await selectedSkillRoots(config.skillsDir, config.skillNames, home) : [];
   const hasShell = toolIds.includes('shell');
   const plugins = [
     ...mcpPlugins,
@@ -327,5 +338,5 @@ export async function writeChatProfile(config: ChatProfileConfig, home: string):
     ...(maxToolRounds === undefined ? [] : [localPlugin('tool-round-limit', { maxToolRounds })]),
     localPlugin('model-request', { temperature, stepLimit }),
   ];
-  return writeProfile(home, 'chat', { model, personaPrefix, skillRoots, hasShell }, plugins);
+  return writeProfile(home, 'chat', { model, personaPrefix, skillRoots, hasShell, hasSkills }, plugins);
 }

@@ -110,7 +110,7 @@ function scopeGuard(workspace, readOnlyRoots = []) {
   const fs = new LocalFileSystem(ctx, { cwd: workspace, diffBasisMaxBytes: 10 * 1024 * 1024 });
   let guard;
   fileScope({ fs, on(_event, handler) { guard = handler; }, workingDirectory: { ensure: async () => workspace } },
-    { workspace, readOnlyRoots, officeTools: ['inspect_document'] });
+    { workspace, readOnlyRoots });
   return (name, args) => guard({ name, arguments: args, signal: new AbortController().signal }, () => ({ kind: 'allow' }));
 }
 
@@ -118,7 +118,7 @@ test('task tool selection rejects patch mutation tools', async context => {
   await assert.rejects(taskFixture(context, { tool_selection: { tool_ids: ['apply_patch'] } }), /tool_selection/);
 });
 
-for (const tool of ['shell', 'read', 'write', 'edit', 'skill', 'office', 'grep', 'glob', 'read_image']) {
+for (const tool of ['shell', 'read', 'write', 'edit', 'skill', 'grep', 'glob', 'read_image']) {
   test(`checkpointed tasks accept local tool ${tool}`, async context => {
     const { directory, workspace, config } = await taskFixture(context);
     const protocol = await TaskResultProtocol.open({
@@ -128,7 +128,7 @@ for (const tool of ['shell', 'read', 'write', 'edit', 'skill', 'office', 'grep',
   });
 }
 
-for (const tool of ['mcp', 'publish_event', 'web', 'unapproved_business_tool', 'apply_patch']) {
+for (const tool of ['office', 'mcp', 'publish_event', 'web', 'unapproved_business_tool', 'apply_patch']) {
   test(`checkpointed tasks reject nonlocal or unapproved tool ${tool}`, async context => {
     const { directory, workspace, config } = await taskFixture(context);
     await assert.rejects(TaskResultProtocol.open({
@@ -192,7 +192,6 @@ test('all read paths use readonly roots', async context => {
   const guard = scopeGuard(workspace, [skills]);
   assert.equal((await guard('glob', { path: skills, pattern: '*' })).kind, 'allow');
   assert.equal((await guard('grep', { path: skills, pattern: 'guide' })).kind, 'allow');
-  assert.equal((await guard('inspect_document', { input: join(skills, 'guide.md') })).kind, 'allow');
   assert.equal((await guard('read_image', { file_path: join(directory, 'outside.png') })).kind, 'deny');
   assert.equal((await guard('grep', { path: directory, pattern: '.' })).kind, 'deny');
   assert.equal((await guard('glob', { pattern: '*' })).kind, 'allow');
@@ -268,7 +267,7 @@ test('task profile includes configured skill roots and relative readonly paths',
   const { config, home, workspace, skills } = await taskFixture(context, { read_only_paths: ['../reference'] });
   config.extraSkillRoots = [skills, skills];
   config.readOnlyPaths.push(skills);
-  config.toolIds = ['skill'];
+  config.toolIds = ['skill', 'read'];
   const rows = JSON.parse(await readFile(await writeTaskProfile(config, home, workspace), 'utf8'));
   const scope = rows.at(-1).insert.find(row => row.id === 'diagent-task-file-scope');
   assert.deepEqual(scope.config.readOnlyRoots, [skills, resolve(workspace, '../reference')]);

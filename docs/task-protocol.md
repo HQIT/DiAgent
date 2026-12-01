@@ -77,7 +77,7 @@ node --test tests/task-protocol-schema.test.mjs
 | `DIAGENT_TASK_RESUME_SESSION` | 续跑时复用原 DSH 会话 UUID |
 | `DIAGENT_ENABLE_DIOS_EVENTS` | 显式 `true` / `false` 优先；省略时，设置了 `DIAGENT_TASK_PROTOCOL_DIR` 或 `DIAGENT_TASK_MODEL_SOCKET` 则默认关闭，否则默认开启以兼容旧 DiOS 任务；其他值拒绝 |
 
-`DIAGENT_TASK_MODEL_SOCKET` 与 `DIAGENT_TASK_MODEL_REFRESH_PATH` 至少设置一个，才能启用 `shell`、文件工具、Office 和宿主工具。只有 refresh 时沿用 HTTP 模型桥；只有 socket 时由 DiAgent 父进程以 root 转发到 broker 子进程。
+`DIAGENT_TASK_MODEL_SOCKET` 与 `DIAGENT_TASK_MODEL_REFRESH_PATH` 至少设置一个，才能启用 `shell`、文件工具和宿主工具。只有 refresh 时沿用 HTTP 模型桥；只有 socket 时由 DiAgent 父进程以 root 转发到 broker 子进程。内置 WASM `office` 工具已退场，配置会被拒绝；原生 LibreOffice 业务镜像通过独立的 Skills、Shell 与文件授权提供 Office 能力。
 
 ## 模型入口
 
@@ -183,4 +183,4 @@ node --test tests/task-protocol-schema.test.mjs
 - 只读 v1 结果的旧调度器仍可通过 `error` 读取失败码。
 - 没有 `model-socket` 能力的旧镜像继续由宿主注入 `run.mjs` 和 `model-refresh.json`。
 - 新镜像通过 `org.hqit.diagent.model-socket=1` 声明 socket 能力。
-- 工作区工具、Office 和宿主工具要求受管模型入口（socket 或 refresh），不再单独依赖 refresh 文件。
+- 工作区工具和宿主工具要求受管模型入口（socket 或 refresh），不再单独依赖 refresh 文件；内置 WASM `office` 授权始终拒绝。

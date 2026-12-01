@@ -21,9 +21,23 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 当前 ticket
 
+- [ ] 将最小内核与双镜像两个提交整合到 `af380a2`：保留运行时加固与授权能力包，核对 CI 测试清单，完成 Windows 构建、全量回归和独立代码/HLD 评审。原 worktree 的 Git 元数据超出沙箱可写范围，先在项目内隔离副本重放并验证，原分支更新待执行。
+
 - [x] 收紧任务工具与技能读取授权，并统一检查点本地工具名单。按配置/schema、检查点、技能路径和宿主错误边界逐项红绿验证；代码/HLD 双审及本地回归通过。Linux 容器复验、提交和推送由父 Agent 执行。
 
   2026-12-01 本地验收：移除额外文件变更工具及其直接依赖，锁文件与引入直接依赖前一致；检查点复用工作区工具名单。技能读取仅授权所选真实目录及私有视图，具名角色不开放整个技能根，只读根去重并容忍缺失/解析失败。宿主错误缺少 HTTP 状态时输出 `unknown`。配置/schema、三个读取工具检查点、技能隔离、只读根去重和解析异常、宿主错误均已红绿验证。Node 24.18.0 `npm.cmd run build` 通过；指定五个测试文件 99 项，95 通过、4 项 Linux 专用跳过、0 失败；`git diff --check` 通过。两路独立评审均通过；评审发现的单文件只读授权回归已补红绿测试修复，代码 reviewer 独立复跑 20 项通过，HLD reviewer 独立复跑三个可选根/单文件用例通过。保留任务级技能目录并集和路径检查/打开分步边界，不引入角色间独立文件 ACL。
+
+- [x] 实现运行时最小内核与按授权加载的 Files、Shell、Skills、具名子 Agent 能力包，退场内置 WASM Office。Task/Chat 固定禁用 37 项插件（完整 ID 见 `src/dsh/profile.ts` 的 `sharedDisabled`），未授权时关闭相应能力包，具名委托关闭泛化 `tool-subagent`。保留约定的管理和调度基础设施，显式设置 `includeHarnessIdentity: false`；无因 Cordis 硬依赖而恢复的禁用项。配置解析拒绝 `office`，独立 HTTP 控制器对主、子角色的 `office` profile 均在启动容器前返回 500。
+
+  2026-12-01 本地验收（Windows / Node 24.22.1）：最小 Task/Chat、文件授权、Skills 授权、子角色能力并集和旧默认兼容先见红再通过；Office 配置拒绝与子角色 HTTP profile 提前拒绝同样经过红绿。真实 DSH 验证了文件 `write → edit → read`、Skills 开关及调用、具名子 Agent、角色 MCP 隔离、纯文本推理和收尾。测试变更位于 `tests/dsh-task.test.mjs`、`tests/dsh-service.test.mjs`、`tests/standalone-task-api.test.mjs`，公共授权断言位于 `tests/profile-contract.mjs`。
+
+  初始化回归首轮因 SDK 默认 10 秒上限失败；对照诊断显示修改前 profile 也出现 13.128 秒正常启动，精简 profile 约 9.6 秒正常启动，均无 Cordis 缺服务错误。真实 MCP 工具发现延迟 10.5 秒的用例先复现初始化超时，再在共享启动层设置 30 秒初始化上限后通过；整体超时和取消继续由调用方 signal 控制，无自动重试。独立代码与 HLD 评审均通过，已修正身份前缀精确断言并补齐子角色 HTTP 拒绝。设计继续复用 `writeProfile`、工具名单与角色资源隔离；无需引入能力注册表、Strategy 或 Factory。
+
+  `npm run build` 通过。最终 `node --test --test-concurrency=1` 运行 `dsh-service`、`dsh-task`、`publish-event`、`task-result-protocol`、`task-tool-events`、`task-host-tools`、`task-custom-skills`、`task-protocol-schema`、`task-artifacts`、`standalone-task-api` 十个测试文件：**178 项，160 通过、18 平台跳过、0 失败**。本地日志为 `.cache/slim-tests-final.log`；`git diff --check` 通过。内存测量口径和后续修复仅登记在下方专节，未实现。
+
+  改动文件：`src/dsh/profile.ts`、`src/dsh/task-runtime.ts`、`src/dsh/plugins/task-file-scope.ts`、`src/task/config.ts`、`src/task/result-protocol.ts`、`src/task-api/profiles.ts`；上述三个测试文件及 `tests/profile-contract.mjs`；`README.md`、`docs/TODO.md`、`docs/task-protocol.md`、`docs/2026-11-diagent-dsh-architecture.md`、`docs/2026-11-task-runtime-compatibility.md`。
+
+- [x] 在 Linux 目标镜像复验本轮精简 profile：使用本地 `chatecnu/diagent-office-runtime:0.2` 镜像挂载编译后的 `dist/`、`tests/`、`schema/`、`docs/`、`workspace/` 运行 9 个核心测试文件（170 项）：**169 通过、1 项非 Linux 专用跳过、0 失败**。Windows 跳过的全部 18 项 Linux 专属用例（Service Shell 能力包/工具流/并发、root UID 65534 模型刷新、Unix socket、跨进程恢复与宿主工具）均一次通过。
 
 - [x] 剥离 DiOS 私有路径、Token 与默认配置耦合，保留 DiOS 兼容格式。通用 MCP 支持宿主 URL、token 和 headers，旧格式接受安全 Bearer Token；模型刷新桥复用同一校验。Task 协议目录或模型 socket 默认关闭 DiOS 事件，显式开关及旧任务默认值保留。Service 支持部署监听地址、端口和单轮超时，403 文案面向通用宿主。
 
@@ -52,9 +66,9 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 - [x] 一次性任务支持可选事件、结构化终态和持久检查点。代码和设计评审验证请求前暂停、工具输出保留、授权重发、结果大小和 Unicode 边界。Linux 用固定版 DSH 和模拟模型在另一进程恢复会话，已写文件只产生一次副作用。任务和常驻服务等离线回归 55 项通过，另有一项非 Linux 平台用例在 Linux 跳过。目标部署待验证。
 
-- [x] 一次性 CLI 任务支持显式 `office` 授权。代码和设计评审确认复用受管模型代理和工作区路径校验，保留具名子 Agent 隔离。锁定版 DSH Linux 回归验证 Office 与自定义 Skill 共存、工具按需激活、拒绝工作区外文件。独立 HTTP 控制器提前拒绝无法注入受管模型授权的 Office profile。隔离容器内使用模拟模型完成 DOCX/PPTX 新建、修改和 PDF 转换。目标部署联调待验证。
+- [x] 历史验收：一次性 CLI 任务支持显式 `office` 授权。内置 WASM Office 已退场，此授权契约由上方运行时收口取代。此前锁定版 DSH Linux 回归验证过 Office 与自定义 Skill 共存、工具按需激活及工作区范围，隔离容器内完成过 DOCX/PPTX 新建、修改和 PDF 转换。
 
-- [x] 恢复一次性任务默认配置的 DSH Office Skills 和工具，保留显式工具名单与具名子 Agent 的授权。Linux 回归 20 项通过。锁定版 DSH 使用模拟模型加载 Office Skill，生成 Word 和 PPT 并通过 `office_convert` 转为 PDF。镜像内置字体可直接渲染中文 PPT。代码和设计评审确认模型回看预览图还需声明图片输入能力。
+- [x] 历史验收：一次性任务默认配置曾加载 DSH Office Skills 和工具，Linux 回归 20 项通过，验证过 Word/PPT 生成及 PDF 转换。内置 WASM Office 已退场，Task 默认配置也禁用此能力；原生 LibreOffice 业务镜像单独提供 Office 工作流。
 - [x] 常驻 Chat 接收 DiOS 下发的推理预算。DSH 在生成请求前拦截超额步骤，工具轮次复用已有插件。隔离 Docker 验证 SSE 阻塞时一步预算只发出一次生成请求。常驻回归 30 项通过、1 项按平台跳过，任务和独立 API 17 项通过。代码与设计评审已核对两种入口和预算边界。
 - [x] 常驻 DSH 服务接回独立部署的旧工具目录、同步 CloudEvent、`session_id` 与会话管理。Linux Docker 常驻回归 27 项通过、1 项按平台跳过。代码和设计评审确认目录与旧工具选择共用发现规则，受管模式通过 DiOS 查询工具与管理会话，事件仍校验模型授权。
 - [x] 本地 v0.1 统一验收。当前两个工作区构建 DSH task/service 和 DiOS 前端。DiAgent Linux 回归 38 项通过（1 项非 Linux 专用跳过），DiOS 后端 63 项通过。Reviewer 旧 Python、DSH、回滚三轮任务为 `65bcd0172b81`、`1344d8bb6f06`、`cddcfdc5bea9`。中间一轮运行中重启 DiOS，恢复后仍登记产物和完成事件。Chromium 在事件日志看到 `dispatched`，活动总览显示三个任务均已完成。
@@ -120,6 +134,20 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 - [x] 开启 Task 模型代理和刷新后，支持显式授予 `shell`、`read`、`write` 和 `edit`。Linux DSH 验收覆盖 Shell 和工作区读写，拒绝原生文件工具访问工作区外目标；Shell 继承不到刷新文件路径，DiOS 产物收集拒绝符号链接。代码和设计评审完成。文件工具的前置校验与 DSH 实际打开仍分两步。
 - [ ] 补齐兼容模式一次性任务的启动恢复，并复核已分配给 Task 的 Skill 改名或删除时的行为。受管推理下已签发授权的启动窗口已有恢复覆盖。
 - [ ] 评估同一次任务的多个 Agent 共用容器。届时验证子任务的上下文、工具权限、文件读写和失败处理。暂缓实现。
+
+## 运行时内存与后续修复
+
+### 运行时内存测量口径
+
+- [ ] 同一时间轴采集全栈 `Gateway + Redis + 活跃沙箱` 的同时峰值，记录并发数、能力包组合、启动/推理/工具执行/收尾阶段和镜像版本。单沙箱容器峰值不能代表全栈容量。
+- [ ] 读取 cgroup `memory.current`、`memory.peak`、`memory.stat`，区分 `anon` 与 `file` page cache；分别报告常驻固定基座 `anon` 和增加一个活跃任务的边际 `anon`，避免把可回收缓存当作进程常驻内存。
+- [ ] 采样间隔不超过 0.5 秒，同时拆分 Gateway、Redis、任务入口、DSH、模型代理及工具子进程的 RSS，记录父子关系。容器内存与进程 RSS 分列，解释共享页及缓存造成的差异。
+
+### 运行时后续修复
+
+宿主诊断、只读根与二进制保护、输出提示与模型参数控制、16 MiB 文本请求上限已由运行时加固实现。剩余需求：
+
+- [ ] 配合 `context_length` 压缩，设计面向 KV-Cache 的批量 `write/edit` 参数折叠插件，减少重复文件内容进入后续上下文；保留工具结果、错误定位和恢复语义。
 
 ## 已验证的本地基线
 

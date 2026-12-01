@@ -86,8 +86,10 @@ export async function loadTaskProfile(profile: string, prompt: string): Promise<
 
   const { task, models } = template;
   const selected = isObject(task.tool_selection) ? task.tool_selection.tool_ids : undefined;
-  if (Array.isArray(selected) && selected.includes('office')) {
-    throw new TaskApiError(500, 'Office tools require the managed task model bridge, unavailable in the standalone controller');
+  const roles = [task, ...(Array.isArray(task.subagents) ? task.subagents.filter(isObject) : [])];
+  if (roles.some(role => isObject(role.tool_selection) && Array.isArray(role.tool_selection.tool_ids)
+      && role.tool_selection.tool_ids.includes('office'))) {
+    throw new TaskApiError(500, 'Built-in WASM office tools are retired; use a native LibreOffice image with skill, shell, and file tools');
   }
   const skills = profilePath(task.skills_dir ?? 'skills');
   const mcp = await mcpAssetPath(profile, task.mcp_config_path);

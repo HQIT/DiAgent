@@ -329,15 +329,12 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
       throw new TaskConfigError('task.tool_selection requires tool_ids and does not accept tool_config');
     }
     toolIds = [...new Set(stringList(selection.tool_ids, 'task.tool_selection.tool_ids'))];
-    if (toolIds.some(id => !['skill', 'mcp', 'publish_event', 'office', ...taskWorkspaceTools,
+    if (toolIds.includes('office')) {
+      throw new TaskConfigError('Built-in WASM office tools are retired; use a native LibreOffice image with skill, shell, and file tools');
+    }
+    if (toolIds.some(id => !['skill', 'mcp', 'publish_event', ...taskWorkspaceTools,
       ...(hostTools ?? []).map(tool => tool.name)].includes(id))) {
       throw new TaskConfigError('task.tool_selection contains an unsupported tool');
-    }
-    if (toolIds.includes('office')) {
-      if (subagents.length > 0) throw new TaskConfigError('Office tools cannot be enabled with named subagents');
-      if (!managedModel) {
-        throw new TaskConfigError('Office tools require the managed task model bridge');
-      }
     }
     if (toolIds.some(id => taskWorkspaceTools.includes(id)) && !managedModel) {
       throw new TaskConfigError('Shell and file tools require the managed task model bridge');

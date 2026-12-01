@@ -33,8 +33,8 @@ async function isBinaryFile(ctx: Context, target: FsTarget, signal: AbortSignal)
 }
 
 /** 校验文件工具的规范化目标，DSH 仍执行实际文件操作和写入策略。 */
-export function apply(ctx: Context, { workspace, officeTools = [], readOnlyRoots = [] }: {
-  workspace: string; officeTools?: string[]; readOnlyRoots?: string[];
+export function apply(ctx: Context, { workspace, readOnlyRoots = [] }: {
+  workspace: string; readOnlyRoots?: string[];
 }): void {
   ctx.on('tools/pre-execute', async (execution, next) => {
     const args = execution.arguments;
@@ -42,7 +42,6 @@ export function apply(ctx: Context, { workspace, officeTools = [], readOnlyRoots
     let path: unknown;
     if (taskFileTools.includes(execution.name) && 'file_path' in args) path = args.file_path;
     if (['glob', 'grep'].includes(execution.name)) path = 'path' in args ? args.path : '.';
-    if (officeTools.includes(execution.name) && 'input' in args) path = args.input;
     const paths = typeof path === 'string' ? [path] : [];
     if (!paths.length) return next();
     const { agent, signal } = execution;

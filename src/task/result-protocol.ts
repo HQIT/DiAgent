@@ -27,7 +27,7 @@ export class TaskResultProtocol {
     const directory = env.DIAGENT_TASK_PROTOCOL_DIR;
     const resume = env.DIAGENT_TASK_RESUME_SESSION;
     const canPause = env.DIAGENT_TASK_PAUSE_ON_LIMIT === 'true';
-    const localTools = new Set([...taskWorkspaceTools, 'skill', 'office']);
+    const localTools = new Set([...taskWorkspaceTools, 'skill']);
     if (env.DIAGENT_TASK_HOST_TOOL_BRIDGE === 'true'
         && (config.managedModelSocket || config.managedModelRefresh)) {
       config.hostTools?.forEach(tool => localTools.add(tool.name));
