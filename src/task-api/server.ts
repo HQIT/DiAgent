@@ -1,12 +1,11 @@
 /** 独立任务的宿主机 HTTP 入口。 */
-import { timingSafeEqual } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
-import { findArtifact, listArtifacts } from './artifacts.js';
+import { openArtifact, listArtifacts } from './artifacts.js';
 import { createTaskDocker, validateTaskResources, type TaskDocker, type TaskResourceLimits } from './docker.js';
-import { parseResumeInput, parseTaskInput, TaskApiError } from './inputs.js';
-import { isTerminal, TaskJobs, type TaskJobsOptions } from './jobs.js';
+import { parseResumeInput, parseTaskInput, parseTaskListQuery, TaskApiError } from './inputs.js';
+import { TaskJobs, type TaskJobsOptions } from './jobs.js';
 import { eventCursor, streamEvents, traceSnapshot } from './stream.js';
 import { join, resolve } from 'node:path';
 import { readMultipart } from './multipart.js';
@@ -67,11 +66,18 @@ async function handle(req: IncomingMessage, res: ServerResponse, jobs: TaskJobs,
 
   const [root, version, tasks, id, resource, ...segments] = decodeSegments(req.url ?? '');
   if (root !== '' || version !== 'v1' || tasks !== 'tasks') throw new TaskApiError(404, 'Not Found');
+  if (req.method === 'GET' && id === undefined) return reply(res, 200, await jobs.list(parseTaskListQuery(new URL(req.url!, 'http://localhost').searchParams)));
   if (req.method === 'POST' && id === undefined) {
+    const key = req.headers['idempotency-key'];
+    if (key !== undefined && (typeof key !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))) throw new TaskApiError(400, 'Invalid Idempotency-Key header');
     const multipart = /^multipart\/form-data(?:;|$)/i.test(req.headers['content-type'] ?? '')
       ? await readMultipart(req, options.root + '/.uploads', options.maxUploadBytes ?? 100 * 1024 * 1024) : undefined;
     let job;
-    try { job = await jobs.submit(multipart?.input ?? parseTaskInput(await readBody(req)), multipart?.files); }
+    try {
+      const result = await jobs.submitOnce(multipart?.input ?? parseTaskInput(await readBody(req)), multipart?.files, key);
+      job = result.task;
+      if (result.replayed) res.setHeader('X-Idempotent-Replayed', 'true');
+    }
     finally { await multipart?.cleanup(); }
     res.setHeader('Location', '/v1/tasks/' + job.id);
     return reply(res, 202, job);
@@ -98,19 +104,22 @@ async function handle(req: IncomingMessage, res: ServerResponse, jobs: TaskJobs,
     if (resource === 'trace') return traceSnapshot(res, path, after, id, ['1', 'true'].includes(query.get('download') ?? ''));
     return streamEvents(req, res, jobs, id, path, after, options.sseKeepaliveMs ?? 15_000, serverSignal);
   }
-  if (!isTerminal(job)) throw new TaskApiError(409, 'Artifacts are available when the task finishes');
-
-  const output = jobs.output(id);
-  if (segments.length === 0) return reply(res, 200, { artifacts: await listArtifacts(output) });
-  const artifact = await findArtifact(output, segments);
-  res.writeHead(200, {
-    'Content-Type': 'application/octet-stream',
-    'Content-Length': artifact.size,
-    'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(segments.at(-1)!)
-      .replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16)),
-    'Cache-Control': 'no-store',
+  return jobs.readArtifacts(id, async () => {
+    const output = jobs.output(id);
+    if (segments.length === 0) return reply(res, 200, { artifacts: await listArtifacts(output) });
+    await jobs.assertArtifactsReadable(id);
+    const artifact = await openArtifact(output, segments);
+    try {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': artifact.size,
+        'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(segments.at(-1)!)
+          .replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16)),
+        'Cache-Control': 'no-store',
+      });
+      await pipeline(artifact.handle.createReadStream({ autoClose: false }), res);
+    } finally { await artifact.handle.close(); }
   });
-  await pipeline(createReadStream(artifact.path), res);
 }
 
 /** 创建未监听的服务，供宿主机入口和接口测试复用。 */
@@ -127,7 +136,12 @@ export function createTaskApiController(options: TaskApiOptions, docker: TaskDoc
   const expected = Buffer.from('Bearer ' + options.token);
   const jobs = new TaskJobs(options.root, options.profiles, docker, options);
   const server = createServer((req, res) => {
+    const suppliedId = req.headers['x-request-id'];
+    const requestId = typeof suppliedId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(suppliedId) ? suppliedId : randomUUID();
+    res.setHeader('X-Request-Id', requestId);
     void handle(req, res, jobs, expected, options, stopping.signal).catch(error => {
+      if (!(error instanceof TaskApiError)) process.stderr.write(JSON.stringify({ level: 'error', event: 'http_error', request_id: requestId,
+        method: req.method, status: 500, error_name: error instanceof Error ? error.name : 'UnknownError' }) + '\n');
       if (res.headersSent) return res.destroy();
       if (error instanceof TaskApiError) {
         if (error.status === 429) res.setHeader('Retry-After', '5');
@@ -138,7 +152,7 @@ export function createTaskApiController(options: TaskApiOptions, docker: TaskDoc
   });
   const closeServer = server.close.bind(server);
   server.close = (...args: Parameters<Server['close']>) => { stopping.abort(); return closeServer(...args); };
-  server.on('close', () => { stopping.abort(); void jobs.close().catch(() => process.emitWarning('Task controller cleanup failed')); });
+  server.on('close', () => { stopping.abort(); void jobs.close().catch(() => process.stderr.write(JSON.stringify({ level: 'warn', event: 'task_cleanup_failed' }) + '\n')); });
   // await using 必须等 broker 撤销完成，避免遗留 socket 或句柄。
   const dispose = server[Symbol.asyncDispose].bind(server);
   server[Symbol.asyncDispose] = async () => { await dispose(); await jobs.close(); };
@@ -170,6 +184,27 @@ if (import.meta.main) {
   }, docker);
   const port = Number(env.DIAGENT_TASK_API_PORT ?? 8001);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid DIAGENT_TASK_API_PORT');
-  await jobs.reconcile();
+  await jobs.acquireLock();
+  try { await jobs.reconcile(); }
+  catch (error) { await jobs.close(); throw error; }
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.stderr.write(JSON.stringify({ level: 'info', event: 'control_plane_shutdown', signal, phase: 'start' }) + '\n');
+    const force = setTimeout(() => { server.closeAllConnections(); }, 10_000);
+    force.unref();
+    const closed = new Promise<void>((accept, reject) => server.close(error => error ? reject(error) : accept()));
+    void closed.then(() => jobs.close()).then(() => {
+      clearTimeout(force);
+      process.stderr.write(JSON.stringify({ level: 'info', event: 'control_plane_shutdown', signal, phase: 'complete' }) + '\n');
+      process.exit(0);
+    }).catch(() => {
+      process.stderr.write(JSON.stringify({ level: 'error', event: 'task_cleanup_failed' }) + '\n');
+      process.exit(1);
+    });
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
   server.listen(port, env.DIAGENT_TASK_API_HOST || '127.0.0.1');
 }

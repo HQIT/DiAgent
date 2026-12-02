@@ -62,7 +62,7 @@ jobs:
           docker run --rm --pull never \
             --mount "type=bind,source=$GITHUB_WORKSPACE/tests,target=/app/tests,readonly" \
             --entrypoint node diagent-control:ci \
-            --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs tests/task-api-multipart.test.mjs tests/task-api-stream-cancel.test.mjs tests/task-api-host-tools-resume.test.mjs tests/task-api-docker-dood.test.mjs tests/task-api-control-runtime.test.mjs
+            --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs tests/task-api-multipart.test.mjs tests/task-api-stream-cancel.test.mjs tests/task-api-host-tools-resume.test.mjs tests/task-api-docker-dood.test.mjs tests/task-api-control-runtime.test.mjs tests/task-api-hardening.test.mjs
 
       - name: Test service image
         run: |

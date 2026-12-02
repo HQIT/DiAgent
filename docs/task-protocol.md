@@ -154,6 +154,8 @@ Shell gate 只检查顶层直接 `rm` 调用的确定性路径，保护工作区
 
 `result.json` 的 `error_code` 优先于退出码；退出码只用于没有结果文件的兜底。
 
+HTTP 控制平面额外要求容器退出码为 `0`，才会将运行判定为 `completed` 或 `paused`。
+
 ### `events.ndjson`
 
 每行一个 version 1 事件：

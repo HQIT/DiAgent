@@ -13,6 +13,18 @@ export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** 对 JSON 对象递归按键排序，数组保留顺序，供请求与工具参数指纹共用。 */
+export function canonicalJson(value: unknown): string {
+  const result = JSON.stringify(value, (_key, item: unknown) => {
+    if (isObject(item) && [Object.prototype, null].includes(Object.getPrototypeOf(item))) {
+      return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]));
+    }
+    return item;
+  });
+  if (result === undefined) throw new TypeError('Expected a JSON value');
+  return result;
+}
+
 /** 检查单个文件名在 Linux 和 Windows 的宿主机上能否安全拼接。 */
 export function isPathSegment(value: string): boolean {
   return value.length > 0 && value !== '.' && value !== '..'
@@ -39,6 +51,23 @@ export interface TaskInput extends TaskOverrides {
   prompt: string;
   files: Record<string, string>;
   model?: string | Record<string, unknown>;
+}
+
+export const taskStatuses = ['starting', 'running', 'paused', 'completed', 'failed', 'cancelled'] as const;
+export interface TaskListQuery { status?: typeof taskStatuses[number]; profile?: string; limit: number; }
+
+/** 列表查询拒绝未知、重复或越界参数，避免歧义与无界响应。 */
+export function parseTaskListQuery(query: URLSearchParams): TaskListQuery {
+  for (const key of query.keys()) {
+    if (!['status', 'profile', 'limit'].includes(key) || query.getAll(key).length !== 1) throw new TaskApiError(400, 'Invalid task list query');
+  }
+  const status = query.get('status');
+  const profile = query.get('profile');
+  const rawLimit = query.get('limit');
+  if ((status !== null && !taskStatuses.some(value => value === status))
+      || (profile !== null && (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) || !isPathSegment(profile)))
+      || (rawLimit !== null && (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 200))) throw new TaskApiError(400, 'Invalid task list query');
+  return { ...(status === null ? {} : { status: status as TaskListQuery['status'] }), ...(profile === null ? {} : { profile }), limit: rawLimit === null ? 50 : Number(rawLimit) };
 }
 
 /** 提取提交参数。输入文件只写入工作区根目录，非法输入返回 HTTP 400。 */

@@ -3,12 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { validateTaskResources, type ContainerState, type TaskDocker, type TaskResourceLimits } from './docker.js';
-import { isMissingPath, isObject, TaskApiError, type TaskInput, type TaskResumeInput, type TaskOverrides } from './inputs.js';
+import { isMissingPath, isObject, TaskApiError, type TaskInput, type TaskResumeInput, type TaskOverrides, type TaskListQuery } from './inputs.js';
 import { loadTaskProfile, type LoadedTaskProfile } from './profiles.js';
 import { HostToolLedger } from './host-tools.js';
 import { openTaskBroker, type TaskBroker, type TaskUsage } from './broker.js';
 import type { StagedFile } from './multipart.js';
 import type { ModelPool } from './models.js';
+import { readSubmission, requestFingerprint, saveSubmission } from './idempotency.js';
+import { taskStates } from './storage.js';
+import { TaskRootLock } from './root-lock.js';
 
 export interface TaskRecord {
   pause_on_limit?: boolean;
@@ -68,6 +71,8 @@ export class TaskJobs {
   readonly #launching = new Set<string>();
   readonly #launchWait = new Map<string, Promise<void>>();
   readonly #launchFinished = new Map<string, () => void>();
+  readonly #artifactReaders = new Map<string, number>();
+  readonly #lock: TaskRootLock;
   readonly #root: string;
   readonly #profiles: string;
   readonly maxConcurrency: number;
@@ -75,9 +80,11 @@ export class TaskJobs {
   #sweep?: NodeJS.Timeout;
   #sweeping = false;
   #closed = false;
+  #closing?: Promise<void>;
 
   constructor(root: string, profiles: string, private readonly docker: TaskDocker, private readonly options: TaskJobsOptions = {}) {
     this.#root = resolve(root);
+    this.#lock = new TaskRootLock(this.#root);
     this.#profiles = resolve(profiles);
     this.maxConcurrency = options.maxConcurrency ?? 8;
     if (!Number.isSafeInteger(this.maxConcurrency) || this.maxConcurrency < 1) throw new TaskApiError(500, 'Invalid task max concurrency');
@@ -86,8 +93,59 @@ export class TaskJobs {
 
   activeCount(): number { return this.#active.size; }
 
+  /** CLI 在启动对账前显式独占根目录，嵌入调用者可按需启用。 */
+  acquireLock(): Promise<void> {
+    if (this.#closed) return Promise.reject(new Error('Task controller is closed'));
+    return this.#lock.acquire();
+  }
+
+  /** 扫描持久状态而不触发 Docker 刷新，内存只保留响应所需记录。 */
+  async list(query: TaskListQuery): Promise<{ tasks: TaskRecord[]; total: number; truncated: boolean }> {
+    const tasks: TaskRecord[] = [];
+    let total = 0;
+    for await (const stored of taskStates(this.#root)) {
+      if (!stored || (query.status !== undefined && stored.record.status !== query.status)
+          || (query.profile !== undefined && stored.record.profile !== query.profile)) continue;
+      total++;
+      tasks.push(stored.record);
+      tasks.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      if (tasks.length > query.limit) tasks.pop();
+    }
+    return { tasks, total, truncated: total > tasks.length };
+  }
+
   /** 返回已验证 ID 对应的产物目录。 */
   output(id: string): string { return join(this.#root, id, 'workspace', 'output'); }
+
+  /** 以磁盘停止标志和当前启动保护核对产物可读性。 */
+  async assertArtifactsReadable(id: string): Promise<void> {
+    const stored: StoredJob = JSON.parse(await readFile(join(this.#root, id, 'state.json'), 'utf8'));
+    if (stored.stopPending === true || this.#needsStop.has(id)) throw new TaskApiError(409, 'Artifacts are unavailable while the task container is still stopping');
+    if (!isTerminal(stored.record) || this.#launching.has(id)) throw new TaskApiError(409, 'Artifacts are available when the task finishes');
+  }
+
+  /** 持有任务锁直到读取结束，恢复必须等下载关闭句柄后才能启动可写容器。 */
+  readArtifacts<T>(id: string, read: () => Promise<T>): Promise<T> {
+    this.#artifactReaders.set(id, (this.#artifactReaders.get(id) ?? 0) + 1);
+    const previous = this.#busy.get(id);
+    const refreshed = (async () => {
+      await previous;
+      return this.#refresh(id);
+    })();
+    const result = refreshed.then(async record => {
+      await this.assertArtifactsReadable(id);
+      return { record, value: await read() };
+    });
+    const pending = result.then(({ record }) => record, () => refreshed).finally(() => { if (this.#busy.get(id) === pending) this.#busy.delete(id); });
+    this.#busy.set(id, pending);
+    // 读取错误由返回值传播；任务锁本身不能形成未处理拒绝。
+    void pending.catch(() => undefined);
+    return result.then(({ value }) => value).finally(() => {
+      const count = this.#artifactReaders.get(id)! - 1;
+      if (count) this.#artifactReaders.set(id, count);
+      else this.#artifactReaders.delete(id);
+    });
+  }
 
   #protocolDir(id: string): string {
     return this.options.brokerSocketDir && this.#usesBroker.has(id)
@@ -96,12 +154,36 @@ export class TaskJobs {
 
   /** 任务覆盖与上游密钥只在当前调用内解析，不进入 state.json。 */
   submit(input: TaskInput, files: StagedFile[] = []): Promise<TaskRecord> {
-    const pending = this.#submissions.then(() => this.#submit(input, files));
+    return this.submitOnce(input, files).then(result => result.task);
+  }
+
+  /** 幂等索引的查询与创建共用提交队列，重放不消耗新的并发槽位。 */
+  submitOnce(input: TaskInput, files: StagedFile[] = [], key?: string): Promise<{ task: TaskRecord; replayed: boolean }> {
+    const pending = this.#submissions.then(async () => {
+      if (this.#closed) throw new TaskApiError(503, 'Task controller is closed');
+      const fingerprint = key === undefined ? undefined : await requestFingerprint(input, files);
+      if (key !== undefined) {
+        const entry = await readSubmission(this.#root, key);
+        if (entry) {
+          if (entry.fingerprint !== fingerprint) {
+            // 已删除的目录允许替换旧索引；仍存在的任务不应因冲突请求触发 Docker 查询。
+            try { await lstat(join(this.#root, entry.task_id)); }
+            catch (error) { if (isMissingPath(error)) return { task: await this.#submit(input, files, { key, fingerprint: fingerprint! }), replayed: false }; throw error; }
+            throw new TaskApiError(409, 'Idempotency-Key was already used with a different request payload');
+          }
+          try {
+            const task = await this.get(entry.task_id);
+            return { task, replayed: true };
+          } catch (error) { if (!(error instanceof TaskApiError) || error.status !== 404) throw error; }
+        }
+      }
+      return { task: await this.#submit(input, files, key === undefined ? undefined : { key, fingerprint: fingerprint! }), replayed: false };
+    });
     this.#submissions = pending.catch(() => { /* 单次提交失败不阻塞后续提交。 */ });
     return pending;
   }
 
-  async #submit(input: TaskInput, files: StagedFile[] = []): Promise<TaskRecord> {
+  async #submit(input: TaskInput, files: StagedFile[] = [], submission?: { key: string; fingerprint: string }): Promise<TaskRecord> {
     if (this.#closed) throw new TaskApiError(503, 'Task controller is closed');
     if (this.#active.size >= this.maxConcurrency) await this.#refreshActive();
     if (this.#active.size >= this.maxConcurrency) throw new TaskApiError(429, 'Task concurrency limit reached');
@@ -128,6 +210,7 @@ export class TaskJobs {
       await writeFile(config, JSON.stringify(loaded.taskConfig), { mode: 0o600, flag: 'wx' });
       const record: TaskRecord = { id, profile: input.profile, status: 'starting', ...(loaded.pauseOnLimit ? { pause_on_limit: true } : {}), trace_level: loaded.traceLevel, trace_stream_tokens: loaded.traceStreamTokens, created_at: new Date().toISOString() };
       await this.#save(record, false, { pauseOnLimit: loaded.pauseOnLimit, image, imageId, modelSource: loaded.modelSource, taskOptions: this.#taskOptions(loaded) });
+      if (submission) await saveSubmission(this.#root, { version: 1, ...submission, task_id: id, created_at: record.created_at });
       persisted = true;
       this.#active.add(id);
       this.#launching.add(id);
@@ -193,9 +276,11 @@ export class TaskJobs {
 
   /** 与提交共用槽位锁，与刷新和取消共用任务锁；凭据只在当前调用内解析。 */
   resume(id: string, input: TaskResumeInput): Promise<TaskRecord> {
+    if (this.#artifactReaders.has(id)) return Promise.reject(new TaskApiError(409, 'Artifacts are currently being read'));
     const pending = this.#submissions.then(async () => {
       if (this.#closed) throw new TaskApiError(503, 'Task controller is closed');
       await this.#refreshActive();
+      if (this.#artifactReaders.has(id)) throw new TaskApiError(409, 'Artifacts are currently being read');
       if (this.#active.size >= this.maxConcurrency) throw new TaskApiError(429, 'Task concurrency limit reached');
       const previous = this.#busy.get(id);
       const resuming = (async () => {
@@ -210,6 +295,7 @@ export class TaskJobs {
   }
 
   async #resume(id: string, input: TaskResumeInput): Promise<TaskRecord> {
+    if (this.#artifactReaders.has(id)) throw new TaskApiError(409, 'Artifacts are currently being read');
     const dir = join(this.#root, id);
     let stored: StoredJob;
     try { stored = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')); }
@@ -352,6 +438,7 @@ export class TaskJobs {
         : state.status === 'created' ? { error: 'Docker did not start the task container' } : {});
     }
     if (this.#usesBroker.has(record.id) && !this.#brokers.has(record.id)) {
+      process.stderr.write(JSON.stringify({ level: 'warn', event: 'reconcile_orphan', task_id: record.id }) + '\n');
       return this.#finish(record, state, { error_code: 'control_plane_restarted', error: 'Control plane restarted while task broker was active' });
     }
     this.#active.add(record.id);
@@ -430,6 +517,7 @@ export class TaskJobs {
       await this.docker.remove(record.id);
     } catch {
       // 持久化 cleanupPending，在下一次查询或启动对账时重试。
+      process.stderr.write(JSON.stringify({ level: 'warn', event: 'task_cleanup_failed', task_id: record.id }) + '\n');
       return;
     }
     if (orphan) {
@@ -477,6 +565,12 @@ export class TaskJobs {
 
   /** 监听 HTTP 前恢复未结束任务，并重试持久化的容器清理。 */
   async reconcile(): Promise<void> {
+    const uploads = join(this.#root, '.uploads');
+    try {
+      const info = await lstat(uploads);
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Invalid task upload staging directory');
+      for (const name of await readdir(uploads)) await rm(join(uploads, name), { recursive: true, force: true });
+    } catch (error) { if (!isMissingPath(error)) throw error; }
     let entries;
     try { entries = await readdir(this.#root, { withFileTypes: true }); } catch (error) {
       if (isMissingPath(error)) return;
@@ -486,18 +580,25 @@ export class TaskJobs {
       if (!entry.isDirectory() || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(entry.name)) continue;
       try { await this.get(entry.name); } catch (error) {
         if (error instanceof TaskApiError && error.status === 404) continue;
+        process.stderr.write(JSON.stringify({ level: 'warn', event: 'task_cleanup_failed', task_id: entry.name }) + '\n');
         throw error;
       }
     }
   }
 
   /** 停止扫描并撤销模型授权；容器由下次启动对账处理。 */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    this.#closing ??= this.#close();
+    return this.#closing;
+  }
+
+  async #close(): Promise<void> {
     this.#closed = true;
     this.#updateSweep();
     await this.#submissions;
     await Promise.all([...this.#busy.values()].map(pending => pending.catch(() => undefined)));
     await Promise.all([...this.#brokers.values()].map(broker => broker.close()));
     this.#brokers.clear();
+    await this.#lock.release();
   }
 }
