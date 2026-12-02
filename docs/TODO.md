@@ -12,7 +12,7 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 镜像交付
 
-- [x] 收口 `task-base` / `service` 双纯净底座，`office-task` 作为继承完整任务能力的兼容别名。构建期裁掉 WASM Office、经运行时依赖核查可移除的 UI/实验包及 source maps；保留 SDK 协议和 CLI 启动依赖。临时 fixture 对 `pruneRuntime(rootDir)` 的逐项红绿、本地构建与全量测试、独立代码/HLD 评审均完成。CI 保留 `diagent-task:ci` / `diagent-service:ci` 测试标签及 `agent-task` / `agent-service` 发布仓库，Task 测试清单与 `test:task` 完全一致。
+- [x] 收口 `task-base` / `service` 双纯净底座，`office-task` 作为继承完整任务能力的兼容别名。构建期裁掉 WASM Office、经运行时依赖核查可移除的 UI/实验包及 source maps；保留 SDK 协议和 CLI 启动依赖。临时 fixture 对 `pruneRuntime(rootDir)` 的逐项红绿、本地构建与全量测试、独立代码/HLD 评审均完成。CI 保留 `diagent-task:ci` / `diagent-service:ci` 测试标签及 `agent-task` / `agent-service` 发布仓库，当时的 Task 测试清单与本地脚本一致；当前三目标分工见 [控制平面](control-plane.md)。
 
   独立代码与 HLD 评审通过，无剩余阻塞。两路均指出跨层删除不能减少下载体积，runtime 因此使用 BuildKit 只读挂载 build，在同一 `RUN` 中复制并裁剪依赖。`pruneRuntime(rootDir)` 由 Docker 构建 CLI 与临时 fixture 共用；`runtime` 由两种入口共用，`office-task` 直接继承任务入口与标签。没有第二套裁剪策略调用者，不引入 Strategy、Factory 或注册表，避免额外接口与配置成本。静态启动依赖、生产 `ajv`、Task 测试清单完全一致及只读挂载均已复核；裁剪后 Linux 运行证据仍待补齐。
 
@@ -73,10 +73,10 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 - [x] 为宿主已批准的具名业务工具提供原生 DSH 桥接，使用真实调用标识与取消信号，通过受管模型代理访问宿主。显式部署开关与工具名单生效，不放开普通 MCP 或子 Agent 检查点。SDK 八项回归通过，含真实两个进程恢复已完成宿主调用、外部提交一次、401 不重试和最坏 JSON 转义。代码与 HLD 独立审查通过；宿主修复 schema 冻结和交付前未决调用核对。验证使用现有镜像加编译代码，正式服务、发布和目标部署待验收。宿主范围见 llm-agent 的 `docs/office-capability-parity.md`。
 - [x] 为宿主固化的只读自定义技能包增加受管额外技能根，与已选镜像技能共同发现。配置须有部署开关、显式 skill 授权，禁止与具名子 Agent 共享。SDK 三项回归通过，含真实 DSH 读取授权技能；代码与 HLD 双审通过。宿主修复 profile 白名单、frontmatter 同名及 kebab-case、内置名字冲突、安全执行位与恢复冻结；Linux 14 项快照回归及真实 Docker 只读挂载通过。现有镜像加编译代码运行完整 Task 标准名单 33 项通过；尚未发布镜像或验证目标服务。
-- [ ] 操作者将 `tests/task-host-tools.test.mjs` 和 `tests/task-custom-skills.test.mjs` 加入镜像 CI 的显式测试名单，发布包含新协议的镜像并登记宿主工具及自定义技能能力标签；标准 `test:task` 已包含这两个文件。
+- [ ] 镜像 CI 已包含 `tests/task-host-tools.test.mjs` 与 `tests/task-custom-skills.test.mjs`；操作者仍需发布镜像并登记宿主工具及自定义技能能力标签。
 
 - [x] 为一次性任务的工具开始与结束事件保留有限长、白名单字符的调用标识，保留版本和既有字段，不写入原始工具参数。现有 runtime 镜像内的 DSH 0.2.2-rc.3 加本地编译代码挂载验证三个协议用例通过，含乱序完成、标识过滤和真实跨进程暂停恢复。代码与 HLD 独立评审通过，已修复干净目录初始化和标准测试入口遗漏；代码 reviewer 在全新 cwd 独立复验两个工具用例通过。一次 HLD 复验在 DSH 初始化阶段 10 秒超时，重跑三项通过。尚未发布新镜像或验证目标部署。
-- [ ] 操作者将新增 `tests/task-tool-events.test.mjs` 同步到镜像 CI 的显式测试名单，并发布包含该协议的新镜像。`npm run test:task` 已纳入新测试，现有镜像依赖加编译代码挂载运行完整名单 22 项通过；宿主对旧无标识协议只兼容串行，并行明确拒绝。
+- [ ] 镜像 CI 已包含 `tests/task-tool-events.test.mjs`，操作者仍需发布包含该协议的新镜像。`npm run test:task` 已纳入新测试，现有镜像依赖加编译代码挂载运行完整名单 22 项通过；宿主对旧无标识协议只兼容串行，并行明确拒绝。
 
 - [x] 保留任务模型配置声明的图片输入能力。Linux Node 24 的 20 项一次性任务回归通过，覆盖图片声明、文本默认行为，以及托管模型桥对超过 1 MiB 的图文请求的转发。代码与设计评审确认配置解析和 DSH profile 共用现有链路，网关与任务代理的图文请求上限均为 32 MiB。已验证 DiOS 中的 `deepseek-flash` 接收普通文本和图片，Office A/B 使用包含此改动的本地镜像。
 
@@ -177,31 +177,20 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 独立任务控制平面
 
-- [ ] 私有宿主工具 Webhook、耐久幂等账本及显式授权的检查点暂停/恢复已实现，代码与 HLD 独立评审通过；全量本地验收尚未通过。权威契约见 [控制平面](control-plane.md)，Linux Docker 实测由操作者执行。
+- [x] 容器化控制器的本地实现与验收完成：基于 `167979b` 完成 DooD bind 路径翻译、jobs/profile 命名卷子路径、启动配置互斥校验、独立 `control` 镜像、Compose 与三目标 CI。权威部署及 HTTP 契约统一见 [控制平面](control-plane.md)；README 与 AGENTS.md 已同步。开工约定为逐行为 TDD，Docker 构建、部署和发布由操作者执行。
 
-  2026-12-02 本地证据（Windows / Node 24.22.1）：私有工具装配、账本重开重放、broker 工具路由、暂停授权、Docker 开关、HTTP 恢复与跨段 usage 均逐项红绿验证。新增 `tests/task-api-host-tools-resume.test.mjs` **107/107 通过**，覆盖策略边界、凭据不落盘、调用配额、并发重复、超时/中断后的变更保护、结构化错误、真实重定向拒绝、撤销、镜像变化、刷新模型授权、内联模型来源、控制器重启、恢复启动失败、并发槽位及取消。
+  2026-12-02 本地证据（Windows / Node **24.22.1**）：POSIX bind 翻译先失败再通过；越界路径 6 项先报告缺少异常，再通过；目录和单文件命名卷参数先失败再通过；非法映射与输入校验先出现 39 个失败，再全部通过；真实 server CLI 的两组冲突先超时未拒绝，再在监听前退出。新增挂载文件 **57/57 通过**；独立依赖闭包 smoke **1/1 通过**，仅复制 task-api、bearer-token、task/config 和 yaml 并阻止从外部补依赖，未引入 DSH 运行依赖。
 
-  两路评审发现的 broker 关闭早于账本写入完成、私有字段显式 null 校验、坏工具 JSON 缺少结构化错误及恢复启动窗口读到旧流均已红绿修复；进一步收紧账本完成结果与未知字段校验、开放模板暂停的显式工具授权。两路最终独立复跑新增 107 项全部通过，无剩余实现阻塞。沿用 TaskDocker、brokerFactory 和任务锁边界，不引入 Repository、Strategy 或注册表；提交与恢复的资源映射暂保留原有局部装配方式。
+  `npm.cmd run build` 零 TypeScript 错误；最终 `npm.cmd run test:task-api` **319 项，318 通过、1 项 Unix 权限测试平台跳过、0 失败、0 取消**（`.cache/control-container-api-final.log`）。代码评审发现 SSE fixture 缺少 `.cache` 初始化，已在干净 cwd 复现 ENOENT，补齐后该文件 **66/66 通过**（`.cache/control-cold-red.log`、`.cache/control-cold-green.log`）。HLD 评审发现 Windows Compose 客户端与 Linux daemon 来源不能共用盘符路径，已分离 `DIAGENT_CONTROL_PROFILES_PATH` 与 `DIAGENT_TASK_HOST_PROFILES_DIR` 并修正文档。
 
-  `npm.cmd run build` 零 TypeScript 错误；最终 `npm.cmd run test:task-api` **261 项，260 通过、1 项平台跳过、0 失败、0 取消**（`.cache/host-resume-api-final.log`）。`npm.cmd run test:task` **371 项，363 通过、7 项平台跳过、0 失败、1 取消**（`.cache/host-resume-task-final.log`）。`npm.cmd test` **521 项，501 通过、19 项平台跳过、0 失败、1 取消**（`.cache/host-resume-full-final.log`）。后两条均退出码 1，不能视为通过。
+  两路最终独立评审均通过，各自复跑新增文件 **58/58 通过**，无剩余实现阻塞。实际调用者为 server 环境装配、TaskJobs 的提交/恢复与 Docker 参数边界；TaskMountMapping 只保存部署数据，四个挂载复用同一套校验与生成逻辑，不增加 Strategy、Repository 或注册表。编译产物与隔离 smoke 确认 trace 类型导入已擦除，运行时仅依赖 yaml。YAML 解析、原 task/service Compose 配置逐字段一致、实际卷名与三目标 CI 清单检查通过；`git diff --check` 和全仓调试输出/会话代号扫描通过。未执行 Docker 构建、容器部署、CI、提交或推送；本轮未重跑历史 `test:task` / `npm test` 超时项。
 
-  取消均来自既有 `tests/dsh-task.test.mjs:431` 综合用例触及 120 秒上限；单独复验及启用项目内 Node 编译缓存后复验也触及同一上限（`.cache/host-resume-task-recheck.log`、`.cache/host-resume-task-cached-recheck.log`）。未修改测试或放宽时间限制。独立代码评审核对确认：该用例直接启动 `dist/task/main.js`，不经过 task-api；相关 `src/task`、`src/dsh`、测试和锁文件与 `f27efce` 一致，且串行脚本在首个文件执行它，新增测试在最后。具体超时原因仍未定位，整套验收保持未完成。
+- [x] 已实现部署模型池、私有 profile 策略、每任务 broker、协议目录、资源隔离、并发限制、健康检查和重启回收。Windows Node 24 本地构建及接口回归通过，代码/HLD 独立评审通过。停止失败的孤儿继续占槽并扫描重试，凭据不落任务磁盘；沿用 TaskDocker、TaskJobs 与 brokerFactory 边界，无额外注册表或存储抽象。
 
-  待验证：既有综合用例的超时原因及全绿复验；真实 Linux Docker 的 Webhook、暂停/恢复、变更调用幂等保护、socket 挂载和平台权限。权威文档与测试脚本已同步，无新增 npm 依赖；未执行容器部署、提交或推送。
+- [x] 已实现二进制 multipart 流式上传、profile 约束的请求覆盖、全会话树 Trace 与可选 Token、可续传 SSE、轨迹下载和幂等取消。Windows Node 24 的历史全量验收 **414 项，395 通过、19 平台跳过、0 失败、0 取消**（`.cache/control-plane-stage-full.log`）；代码/HLD 评审及末轮游标、取消竞争与继承 Token 策略复核通过。当前接口回归证据见上方最新记录。
 
-- [x] 本地实现与验收完成：二进制流式上传、受 profile 约束的请求覆盖、全会话树步骤与可选 Token 轨迹、可续传 SSE、轨迹下载及幂等取消。基线为 `2aade33`，原 v1 进度协议保持兼容；权威说明见 [控制平面](control-plane.md)。Linux Docker 联调由操作者执行。
+- [x] 已实现私有 Webhook、耐久幂等账本与显式授权的检查点暂停/恢复。新增宿主工具/恢复测试 **107/107 通过**，代码/HLD 独立评审通过；覆盖跨段 usage、账本重开、未知变更保护、超时/取消、凭据、重定向拒绝和镜像校验。broker 关闭等待 handler 与账本收尾，恢复新段重置流文件。当前接口回归包含这些用例。
 
-  2026-12-02 验收：上传、请求收窄、取消、SSE 回放、前驱查询失败与启动失败的取消竞态、慢 Docker 查询下的独立心跳、终帧游标及继承 Token 策略均有红绿证据。真实 DSH 根与具名子会话的文本、推理增量及步骤投影通过，原进度协议保持独立。代码与 HLD 两路评审发现的问题已修复并复核通过；继续共用 TaskDocker/TaskBroker I/O 边界，NdjsonTail 被 SSE 和快照复用，TaskTrace 只由结果协议调用，不增加 Repository、Strategy 或事件总线。权威文档和测试脚本已同步。末轮复核补齐游标跳过 finished 的合成终帧、已断连接不再建立监听，以及继承 Token 默认值的 400/403/自动关闭语义。
+- [ ] 历史全量本地验收的未解项：既有 `tests/dsh-task.test.mjs:431` 综合用例触及 120 秒上限。此前 `npm.cmd run test:task` 为 **371 项，363 通过、7 跳过、1 取消**，`npm.cmd test` 为 **521 项，501 通过、19 跳过、1 取消**，均 0 失败但退出码 1；不能记为全绿。日志为 `.cache/host-resume-task-final.log`、`.cache/host-resume-full-final.log`。该用例直接运行 task/main，不经过控制平面；原因尚未定位，未改测试时限。
 
-  Windows / Node **24.22.1**：`npm.cmd run build` 零 TypeScript 错误；`npm.cmd run test:task-api` **154 项，153 通过、1 项 Unix 权限测试跳过**；最终 `npm.cmd run test:task` **264 项，257 通过、7 项平台跳过**；`npm.cmd test` **414 项，395 通过、19 项平台跳过**。全部 **0 失败、0 取消**。日志为 `.cache/control-plane-stage-api-final.log`、`.cache/control-plane-stage-task-final.log`、`.cache/control-plane-stage-full.log`。`git diff --check` 和 19 个改动文件中的调试输出/会话代号扫描通过，未增加 npm 依赖。
-
-  已验证：逐字节 multipart 分隔、二进制字节保真、碰撞/设备名/文件数/请求与 payload 大小限制、断流及 400/401/403/404/413/429/500 的暂存清理；真实 DSH 全树文本与推理流；标准/完整轨迹映射、字段截断与容量终止、凭据遮盖；SSE 半行/UTF-8/游标/慢查询保活/关闭；取消前撤销 broker、持久化 usage 与回收标记、启动竞争、停止失败持槽及移除失败释放槽；失败/暂停/取消的部分产物下载。
-
-  独立代码与 HLD 最终复核通过，无剩余阻塞。待父流程在真实 Linux Docker 运行二进制上传、步骤/Token Trace SSE、取消、实际 stop/rm 及重启恢复联调；Windows 平台跳过项也需在 Linux 复验。未执行部署、提交或推送。
-
-- [x] 本地实现与验收完成：部署模型池、私有 profile 策略、每任务模型 broker、协议目录、容器资源隔离、并发限制、健康检查和重启回收。权威说明见 [控制平面](control-plane.md)，README 只保留入口链接。
-- TDD 证据：模型解析和 broker 模块先因缺失导出失败；Docker 参数、无内联模型的 profile、公开健康检查与重启回收分别红绿验证。独立评审发现的孤儿停止失败提前释放槽位、子 Agent 模型未同步、容器自报错误码影响占槽、非法空 provider 均有红测与通过复验；启动落盘保护覆盖成功与失败路径。
-- 验收环境：Windows / Node **24.22.1**。`npm run build` 零 TypeScript 错误；`node --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs` **61 项，60 通过、1 项 Unix 权限测试跳过**；`npm run test:task` **171 项，164 通过、7 项平台跳过**；`npm test` **321 项，302 通过、19 项平台跳过**。所有命令均 **0 失败、0 取消**。日志位于 `.cache/control-plane-api-tests.log`、`.cache/control-plane-task-tests.log`、`.cache/control-plane-full-tests.log`。
-- 独立代码与 HLD 评审均复核通过，无剩余阻塞。回收决策使用宿主持久化的 `stopPending`，不能由容器结果字段决定；停止失败继续占槽并扫描重试。`TaskDocker` 的实际调用者为 `TaskJobs` 与 HTTP/生命周期测试，broker factory 为任务装配与本地协议测试提供替换边界；资源校验由 Docker 和私有策略共用。没有额外 Repository、Strategy 或注册表的实际调用需求，避免增加配置和接口维护成本。
-- 已记录边界：Windows Node 使用命名管道测试，Linux 部署使用文件 socket；宿主 socket 路径限制为 104 字节。JSON usage 旁路上限 32 MiB、SSE 单行上限 1 MiB，无法提取时保持零 Token，统计不能替代账单。短协议根目录选项需在重启时保持一致。
-- [ ] 待操作者验证：Linux Docker 真实模型 socket 挂载、无网络任务推理、非空 MCP 网络、资源限制与重启回收。未执行部署、提交或推送。
+- [ ] 操作者验收真实 Linux Docker 与 Windows Docker Desktop：构建 control/task-base，验证单文件 volume-subpath、原生 AF_UNIX socket 和断网任务推理、Windows profile bind/命名卷、MCP 网络、资源限制、上传字节、SSE 两种视图、下载、取消 stop/rm、暂停/恢复及重启回收。CI 在独立 control 镜像内运行控制平面测试并检查 Docker CLI，task 镜像运行 SDK Trace 回归；发布 task/service/control 三张镜像后记录 digest。本文本地检查不替代这些实测。

@@ -26,6 +26,24 @@ FROM runtime AS service
 EXPOSE 8000
 ENTRYPOINT ["node", "dist/service/server.js"]
 
+# 控制器只依赖 Node、yaml 和 Docker CLI，不继承 DSH 执行环境。
+FROM node:24-bookworm-slim AS control
+
+WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=build /app/package.json ./
+COPY --from=build /app/dist/task-api ./dist/task-api
+COPY --from=build /app/dist/bearer-token.js ./dist/bearer-token.js
+COPY --from=build /app/dist/task/config.js ./dist/task/config.js
+COPY --from=build /app/node_modules/yaml ./node_modules/yaml
+RUN node --input-type=module -e "await import('./dist/task-api/server.js')" \
+    && docker --version
+EXPOSE 8001
+ENTRYPOINT ["node", "dist/task-api/server.js"]
+
 FROM runtime AS task-base
 
 RUN mkdir -p -m 0700 /run/diagent

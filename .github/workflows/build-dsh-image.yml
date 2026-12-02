@@ -29,9 +29,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build task and service images
+      - name: Build task, service and control images
         run: |
-          for target in task-base service; do
+          for target in task-base service control; do
             image="${target/task-base/task}"
             docker build --platform linux/amd64 \
               --target "$target" \
@@ -54,7 +54,15 @@ jobs:
             --mount "type=bind,source=$GITHUB_WORKSPACE/schema,target=/app/schema,readonly" \
             --mount "type=bind,source=$GITHUB_WORKSPACE/workspace,target=/app/workspace,readonly" \
             --entrypoint node diagent-task:ci \
-            --test --test-concurrency=1 tests/dsh-task.test.mjs tests/publish-event.test.mjs tests/task-result-protocol.test.mjs tests/task-tool-events.test.mjs tests/task-host-tools.test.mjs tests/task-custom-skills.test.mjs tests/task-protocol-schema.test.mjs tests/task-artifacts.test.mjs tests/task-runtime-hardening.test.mjs
+            --test --test-concurrency=1 tests/dsh-task.test.mjs tests/publish-event.test.mjs tests/task-result-protocol.test.mjs tests/task-tool-events.test.mjs tests/task-host-tools.test.mjs tests/task-custom-skills.test.mjs tests/task-protocol-schema.test.mjs tests/task-artifacts.test.mjs tests/task-runtime-hardening.test.mjs tests/task-trace.test.mjs
+
+      - name: Test control image
+        run: |
+          docker run --rm --pull never --entrypoint docker diagent-control:ci --version
+          docker run --rm --pull never \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/tests,target=/app/tests,readonly" \
+            --entrypoint node diagent-control:ci \
+            --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs tests/task-api-multipart.test.mjs tests/task-api-stream-cancel.test.mjs tests/task-api-host-tools-resume.test.mjs tests/task-api-docker-dood.test.mjs tests/task-api-control-runtime.test.mjs
 
       - name: Test service image
         run: |
@@ -75,7 +83,7 @@ jobs:
         shell: bash
         run: |
           published=()
-          for target in task service; do
+          for target in task service control; do
             repository="ghcr.io/${GITHUB_REPOSITORY,,}/agent-$target"
             image="$repository:dsh-$GITHUB_SHA"
             docker tag "diagent-$target:ci" "$image"

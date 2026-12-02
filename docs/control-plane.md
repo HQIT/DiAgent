@@ -1,6 +1,6 @@
 # DiAgent Zero-SDK 控制平面
 
-本文是独立任务控制平面的权威接口与部署说明。调用者通过 HTTP 提交任务，无需安装 DSH SDK。控制平面运行在 Docker 宿主机，负责策略装配、模型鉴权、任务容器、状态和产物回收。DiOS 的受管执行入口及在线 Chat 服务仍使用各自的接口。
+本文是独立任务控制平面的权威接口与部署说明。调用者通过 HTTP 提交任务，无需安装 DSH SDK。控制平面可直接运行在 Linux Docker 宿主机，也可使用独立的 `target: control` Linux 容器，通过宿主 Docker socket 启动同级任务容器，负责策略装配、模型鉴权、状态和产物回收。DiOS 的受管执行入口及在线 Chat 服务仍使用各自的接口。
 
 ## 架构与安全边界
 
@@ -23,6 +23,177 @@
 - `<profiles>/<name>/` 的所有文件都允许容器读取。私有策略放在其同级 `<profiles>/<name>.control.json`，不挂载进容器。如果公共目录内出现名为 `control.json` 的文件，提交会以 `500` 拒绝。公共模型配置拒绝 `api_key`，MCP 拒绝请求头、URL 凭据、查询参数和旧传输类型。
 - API 服务面向同一部署信任域的调度器；跨主机使用 TLS 反向代理。API token 不提供租户级隔离或按调用者授权。
 - Webhook 地址、鉴权变量名/请求头、超时、调用配额和副作用类型仅由同级私有策略提供，不写入执行配置或任务状态。账本固定在 `<jobDir>/host-tool-ledger.json`，不在可写挂载的协议目录内；账本和上游凭据均不挂载进容器。
+
+## 容器化控制平面与 DooD 挂载
+
+三个构建目标共用编译阶段：`task-base` 执行一次性任务，`service` 提供常驻 Chat，`control` 调度任务。`control` 独立基于 `node:24-bookworm-slim`，仅增加 `ca-certificates`、健康检查所需的 `curl` 和从 `docker:28-cli` 复制的静态 Docker CLI；不继承 `runtime`，没有 DSH 包、bubblewrap、Python 或 Git。
+
+control 的应用复制清单为 `package.json`、`dist/task-api/`、`dist/bearer-token.js`、`dist/task/config.js`、`node_modules/yaml/`。`profiles.ts`、`inputs.ts` 对 TraceLevel 的导入及接口中的 `import(...).TraceLevel` 均在编译时擦除；运行时不会加载 `task/trace.js` 或 `@deepseek-ai/*`。构建阶段实际导入 `server.js` 并执行 `docker --version`；隔离依赖测试阻止从复制清单外解析模块。
+
+```text
+调用者 -> 127.0.0.1:8001 -> agent-control（Linux）
+                              | /var/run/docker.sock
+                              v
+                         宿主 Docker daemon -> 同级 sandbox（task-base）
+                              ^                     ^
+                              |                     |
+                 diagent-control-jobs 命名卷的不同子路径
+                  控制器 /data/jobs      sandbox 仅挂 workspace、task.json、control
+```
+
+这是 Docker-out-of-Docker（DooD）：Docker daemon 在控制器之外运行，容器内的绝对路径并不自动成为 daemon 可见的宿主路径。Docker socket 只挂载给可信控制器，任务容器不获得它；能控制该 socket 等同获得宿主 Docker 管理权。
+
+### 两种挂载来源
+
+| 数据 | 宿主 bind 翻译 | 命名卷子路径 |
+| --- | --- | --- |
+| 任务目录 | `DIAGENT_TASK_API_ROOT=/data/jobs` + `DIAGENT_TASK_HOST_ROOT=/var/lib/diagent/jobs` | `DIAGENT_TASK_API_ROOT=/data/jobs` + `DIAGENT_TASK_JOBS_VOLUME=diagent-control-jobs` |
+| Profile | `DIAGENT_TASK_PROFILES_DIR=/data/profiles` + `DIAGENT_TASK_HOST_PROFILES_DIR=/srv/diagent/profiles` | `DIAGENT_TASK_PROFILES_DIR=/data/profiles` + `DIAGENT_TASK_PROFILES_VOLUME=diagent-profiles` |
+
+任务和 profile 可独立选择来源。两组各自互斥：同时设置 HOST_ROOT/JOBS_VOLUME 或 HOST_PROFILES_DIR/PROFILES_VOLUME 会在监听前抛出含变量名的 `TaskApiError(500, ...)`。未设置对应映射时保留原路径 bind，适合控制器直接运行在 Linux 宿主机。空字符串也算已设置，会被拒绝；禁用某项应取消该环境变量。
+
+宿主路径必须是非空绝对路径，不含控制字符或 `..` 路径段，不能以 `-` 开头。Windows 盘符或反斜杠基路径使用 `\` 拼接，其余使用 `/`；bind 的完整 source 字段按 Docker CSV 规则转义，支持宿主基路径中的逗号与引号。映射内的每个路径必须严格位于对应控制器根目录下，根本身、同前缀的其他目录、跨盘或越界路径均拒绝；子路径段拒绝逗号、引号、控制字符和 Windows 非法名称。部署目录与其中的链接应由可信操作者管理，路径映射不提供新的文件系统沙箱。
+
+命名卷名称必须匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`。Docker Engine **26+** 支持 `volume-subpath`，控制器必须挂载同一个实际卷并在启动 sandbox 前创建好目录与配置文件。传给 Docker 的参数形如：
+
+```text
+--mount type=volume,source=diagent-control-jobs,volume-subpath=<id>/workspace,target=/workspace
+--mount type=volume,source=diagent-control-jobs,volume-subpath=<id>/task.json,target=/run/diagent/task.json,readonly
+--mount type=volume,source=diagent-control-jobs,volume-subpath=<id>/control,target=/run/diagent/protocol
+--mount type=volume,source=diagent-profiles,volume-subpath=reviewer,target=/profile,readonly
+```
+
+只挂载所需子路径，任务看不到整个 jobs 卷、其他任务、`state.json`、私有账本或同级 `reviewer.control.json`。配置单文件与目录使用同一种子路径生成规则；Docker 必须能解析这些已存在的子路径。卷名应使用 `docker volume ls` 中的真实名称，不能误用 Compose 的项目名前缀别名。仓库 Compose 显式将 `name` 固定为 `diagent-control-jobs`。Docker 的子路径与 CSV 语义见 [Volumes](https://docs.docker.com/engine/storage/volumes/)。
+
+下游任务镜像应沿用 task-base 的空挂载目标，尤其不预置 `/run/diagent/task.json`。旧版 Engine 对预置目标文件的单文件 volume-subpath 有 copy-up 问题，见 [Moby 单文件挂载修复](https://github.com/moby/moby/pull/52546)；使用自定义镜像和旧 Engine 时须专门复验。
+
+### Linux 与 Windows Docker Desktop
+
+Linux 服务器可以用默认 local 命名卷，也可将 ext4 等支持 AF_UNIX 的宿主目录 bind 给控制器，再通过 HOST_ROOT 翻译。例如将 `/var/lib/diagent/jobs:/data/jobs` 挂载给控制器，同时设置 `DIAGENT_TASK_HOST_ROOT=/var/lib/diagent/jobs`，不要再设置 JOBS_VOLUME。模型 socket 由控制器在该目录创建，任务通过同一目录挂载访问，无须开放任务网络。
+
+Windows Docker Desktop 应运行 **Linux 容器**，jobs 使用本例的默认 local 命名卷。它存储在 Docker Desktop Linux VM 的原生 Linux ext4 数据盘中，避开 Windows NTFS bind 共享层，控制器可创建真正的 AF_UNIX socket，兄弟容器通过同卷子路径访问。此保证针对 Docker Desktop 默认 local 卷，不包含自行配置的网络或 Windows bind 卷驱动；Windows Node 的命名管道不能替代该 socket。Docker Desktop 的 daemon/VM 与 bind 边界见 [Bind mounts](https://docs.docker.com/engine/storage/bind-mounts/)。
+
+普通只读 profile、模型池文件可以继续使用 Windows bind。PowerShell 启动 Compose 时示例：
+
+```powershell
+$env:DIAGENT_CONTROL_PROFILES_PATH = 'D:/diagent/profiles'
+$env:DIAGENT_TASK_HOST_PROFILES_DIR = '/run/desktop/mnt/host/d/diagent/profiles'
+$env:DIAGENT_CONTROL_MODELS_CONFIG_PATH = 'D:/diagent/models.yaml'
+$env:DIAGENT_TASK_API_TOKEN = '<random-visible-ascii-token>'
+$env:REVIEW_MODEL_API_KEY = '<供应商令牌>'
+docker compose build agent-control agent-task
+docker compose up -d agent-control
+```
+
+`DIAGENT_CONTROL_PROFILES_PATH` 是 Compose 客户端使用的 bind 来源；`DIAGENT_TASK_HOST_PROFILES_DIR` 是控制器内 Linux Docker CLI 发送给 daemon 的来源，二者必须指向同一份数据。Linux 下可只设置后者，Compose 以它作为默认来源。PowerShell 下前者可为盘符路径，后者须为 daemon 可见的 POSIX 共享路径；示例采用 Docker Desktop 常见的 `/run/desktop/mnt/host/d/...`，具体路径须在目标 Desktop 后端核对，不能把 Windows 盘符直接发给 Linux daemon。也可改用已填充的 profile 命名卷避开此差异。Windows bind 路径字符串生成有单元测试；daemon 对路径、单文件子路径及 socket 的真实处理须在目标 Docker 环境验收。
+
+使用 profile 命名卷时，可直接运行控制镜像（先由操作者将公共目录及同级私有策略填充到 `diagent-profiles` 卷）：
+
+```sh
+docker run -d --name diagent-control -p 127.0.0.1:8001:8001 \
+  --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
+  --mount type=volume,source=diagent-control-jobs,target=/data/jobs \
+  --mount type=volume,source=diagent-profiles,target=/data/profiles,readonly \
+  --mount "type=bind,source=$DIAGENT_CONTROL_MODELS_CONFIG_PATH,target=/data/models.yaml,readonly" \
+  -e DIAGENT_TASK_API_HOST=0.0.0.0 -e DIAGENT_TASK_API_TOKEN \
+  -e DIAGENT_TASK_API_ROOT=/data/jobs -e DIAGENT_TASK_JOBS_VOLUME=diagent-control-jobs \
+  -e DIAGENT_TASK_PROFILES_DIR=/data/profiles -e DIAGENT_TASK_PROFILES_VOLUME=diagent-profiles \
+  -e DIAGENT_MODELS_CONFIG_PATH=/data/models.yaml -e REVIEW_MODEL_API_KEY \
+  -e DIAGENT_TASK_IMAGE=dios-diagent-task:dsh-dev dios-diagent-control:dsh-dev
+```
+
+## HTTP 端到端快速开始
+
+以下命令在仓库根目录的 Linux/WSL Bash 中执行，调用端只需 Docker Compose、curl 和 jq。先准备示例部署文件，再替换 token 占位值及 `models.yaml` 中的供应商地址和模型名；API token 只允许可见 ASCII。profile 和模型池目录必须预先存在。原生 PowerShell 可设置上一节的环境变量并使用 `curl.exe`，JSON 参数建议从文件读取。WSL 中的 profile bind 同样要核对 daemon 实际可见的路径，不能假定另一发行版的文件路径自动共享。
+
+```sh
+mkdir -p .cache/control-demo/profiles/reviewer
+export DIAGENT_TASK_HOST_PROFILES_DIR="$PWD/.cache/control-demo/profiles"
+export DIAGENT_CONTROL_MODELS_CONFIG_PATH="$PWD/.cache/control-demo/models.yaml"
+export DIAGENT_TASK_API_TOKEN='<random-visible-ascii-token>'
+export REVIEW_MODEL_API_KEY='<供应商令牌>'
+cat > "$DIAGENT_TASK_HOST_PROFILES_DIR/reviewer/agent-task.json" <<'JSON'
+{"task":{"tool_selection":{"tool_ids":["read"]},"recursion_limit":100}}
+JSON
+cat > "$DIAGENT_TASK_HOST_PROFILES_DIR/reviewer.control.json" <<'JSON'
+{"default_model":"review-model","allowed_models":["review-model"],"allow_pause_on_limit":true,"max_recursion_limit":100,"default_trace_level":"standard"}
+JSON
+cat > "$DIAGENT_CONTROL_MODELS_CONFIG_PATH" <<'YAML'
+default_model: review-model
+models:
+  review-model:
+    provider: openai
+    model: provider-model
+    base_url: https://models.example/v1
+    api_key_env: REVIEW_MODEL_API_KEY
+YAML
+# 编辑上面的模型定义后，由操作者构建并启动。
+docker compose build agent-control agent-task
+docker compose up -d agent-control
+export API=http://127.0.0.1:8001
+curl -fsS "$API/health"
+```
+
+`agent-control` 的健康检查使用 curl；宿主只发布回环地址 8001。控制器在容器中监听 `0.0.0.0`，API root 为 `/data/jobs`，profile 为 `/data/profiles`，模型池为 `/data/models.yaml`。模型池内的 `127.0.0.1` 指向控制器容器自身；宿主模型服务应使用控制器可达的地址。Compose 预传 `REVIEW_MODEL_API_KEY`，其他 `api_key_env` 或 Webhook 鉴权变量须通过部署 override 的 `environment`/`env_file` 显式注入控制器。
+
+JSON 提交、查询和两种实时 SSE（可在另一个终端运行对应 curl）：
+
+```sh
+JOB=$(curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"profile":"reviewer","prompt":"读取 draft.md 并给出三条修改建议","files":{"draft.md":"这是待评阅的草稿。"},"trace_level":"standard","trace_stream_tokens":true}' \
+  "$API/v1/tasks" | jq -er .id)
+curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" "$API/v1/tasks/$JOB"
+curl -fsSN -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  "$API/v1/tasks/$JOB/events?view=progress"
+curl -fsSN -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  "$API/v1/tasks/$JOB/events?view=trace&after_seq=0"
+# 断线时用最后一个已处理的 seq 重连。
+curl -fsSN -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" -H 'Last-Event-ID: 3' \
+  "$API/v1/tasks/$JOB/events?view=trace"
+curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  "$API/v1/tasks/$JOB/trace?download=1" -o .cache/control-demo/trace.ndjson
+```
+
+二进制 multipart 提交不改变字节；示例传入含 NUL 的文件。要让模型识别图片或 PDF，另按任务需要授权相应工具/模型能力，上传本身不会替模型解析文件。
+
+```sh
+printf '\000\001\377\200' > .cache/control-demo/upload.bin
+UPLOAD_JOB=$(curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  -F 'payload={"profile":"reviewer","prompt":"说明处理二进制输入需要哪些信息，不要按文本读取 upload.bin","trace_level":"standard"}' \
+  -F 'file=@.cache/control-demo/upload.bin;type=application/octet-stream' \
+  "$API/v1/tasks" | jq -er .id)
+# 对仍在运行的上传任务取消；重复执行保持同一终态，已完成时原样返回。
+curl -fsS -X DELETE -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" "$API/v1/tasks/$UPLOAD_JOB"
+```
+
+暂停/恢复使用独立任务，避免拿已取消任务恢复。示例先让一个步骤读取草稿，再于下一次模型调用前触及累计步数上限。只有查询确认 `status: paused` 且有 `checkpoint_ref` 才调用恢复；若模型已完成，则提交需要更多步骤的任务验证此分支。
+
+```sh
+PAUSE_JOB=$(curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"profile":"reviewer","prompt":"先读取 draft.md，再根据文件内容评阅","files":{"draft.md":"检查逻辑与证据。"},"tool_ids":["read"],"pause_on_limit":true,"recursion_limit":1}' \
+  "$API/v1/tasks" | jq -er .id)
+curl -fsSN -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" "$API/v1/tasks/$PAUSE_JOB/events?view=progress"
+curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" "$API/v1/tasks/$PAUSE_JOB"
+# 先归档旧段 trace；恢复会重置该段流文件及游标。
+curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  "$API/v1/tasks/$PAUSE_JOB/trace?download=1" -o .cache/control-demo/before-resume.ndjson
+curl -fsS -X POST -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  -H 'Content-Type: application/json' --data '{"recursion_limit":6,"timeout_ms":120000}' \
+  "$API/v1/tasks/$PAUSE_JOB/resume"
+curl -fsSN -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" "$API/v1/tasks/$PAUSE_JOB/events?view=trace&after_seq=0"
+```
+
+当前段终态后列出并下载产物。路径由列表确定，每段 URL 编码；失败、暂停或取消同样允许下载已产生的部分产物。
+
+```sh
+ARTIFACTS=$(curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" "$API/v1/tasks/$JOB/artifacts")
+printf '%s\n' "$ARTIFACTS"
+ARTIFACT_PATH=$(printf '%s' "$ARTIFACTS" | jq -er '.artifacts[0].path | split("/") | map(@uri) | join("/")')
+curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
+  "$API/v1/tasks/$JOB/artifacts/$ARTIFACT_PATH" -o .cache/control-demo/result.bin
+```
 
 ## HTTP 接口
 
@@ -305,7 +476,7 @@ Webhook 响应流总上限为 256 KiB（含 JSON 转义开销）；超过后取�
 
 ## 控制平面环境变量
 
-使用 Node.js 24.9 或更高版本，宿主须有 Docker CLI 和已构建的 Linux task 镜像。先执行 `npm run build`，再执行 `npm run task-api:dsh`。
+直接运行时使用 Node.js 24.9 或更高版本、Docker CLI 和已构建的 Linux task 镜像；先执行 `npm run build`，再执行 `npm run task-api:dsh`。容器部署由 `control` 镜像提供 Node 和 CLI，以下变量传入控制器。
 
 | 变量 | 默认值 / 约束 |
 | --- | --- |
@@ -314,6 +485,10 @@ Webhook 响应流总上限为 256 KiB（含 JSON 转义开销）；超过后取�
 | `DIAGENT_TASK_API_PORT` | `8001`，整数 1–65535 |
 | `DIAGENT_TASK_API_ROOT` | `diagent-jobs`，持久化任务根目录，建议 Linux 使用 `/var/lib/diagent/jobs` 等短绝对路径 |
 | `DIAGENT_TASK_PROFILES_DIR` | `diagent-task-profiles`，部署 profile 根目录 |
+| `DIAGENT_TASK_HOST_ROOT` | 无默认值；API_ROOT 对应的 daemon bind 绝对路径，与 JOBS_VOLUME 互斥 |
+| `DIAGENT_TASK_JOBS_VOLUME` | 无默认值；jobs 所在实际命名卷，使用相对 API_ROOT 的 `volume-subpath`，与 HOST_ROOT 互斥 |
+| `DIAGENT_TASK_HOST_PROFILES_DIR` | 无默认值；PROFILES_DIR 对应的 daemon bind 绝对路径，与 PROFILES_VOLUME 互斥 |
+| `DIAGENT_TASK_PROFILES_VOLUME` | 无默认值；profiles 所在实际命名卷，使用相对 PROFILES_DIR 的只读子路径，与 HOST_PROFILES_DIR 互斥 |
 | `DIAGENT_TASK_IMAGE` | 必填，本机已有的镜像名或 digest；禁止空值、空白及以 `-` 开头 |
 | `DIAGENT_TASK_DOCKER_NETWORK` | 无默认值，仅非空 MCP 任务需要 |
 | `DIAGENT_MODELS_CONFIG_PATH` | 可选，JSON/YAML 部署模型池路径 |
@@ -323,6 +498,19 @@ Webhook 响应流总上限为 256 KiB（含 JSON 转义开销）；超过后取�
 | `DIAGENT_TASK_DEFAULT_CPUS` | `2`，有限数且 `0 < cpus <= 128` |
 | `DIAGENT_TASK_DEFAULT_PIDS_LIMIT` | `256`，安全整数 16–65536 |
 | `DIAGENT_TASK_TIMEOUT_MS` | 未设置时执行器默认 1800000；部署覆盖须为安全整数 1000–2147483647 |
+
+映射的容器根目录由入口先解析为绝对路径；嵌入调用 `createTaskDocker(image, network, defaults, mapping)` 时，显式提供绝对 `containerRoot` / `containerProfilesDir`。这两个根对应 `TaskJobs` 实际使用的目录。
+
+| Compose 配置或动态凭据变量 | 行为 |
+| --- | --- |
+| `DIAGENT_CONTROL_MODELS_CONFIG_PATH` | 仅 Compose 使用，默认 `./models.yaml`，宿主已存在的模型池文件；容器内设置的仍是 **`DIAGENT_MODELS_CONFIG_PATH`**，无 TASK 前缀变体 |
+| `DIAGENT_CONTROL_PROFILES_PATH` | 仅 Compose 使用的 profile bind 来源，默认取 HOST_PROFILES_DIR，再回退到 `/var/lib/diagent/profiles`；Windows 客户端路径与 daemon 路径不同时单独设置 |
+| `DIAGENT_TASK_HOST_PROFILES_DIR` | Compose 默认 `/var/lib/diagent/profiles`，供同级任务挂载使用的 daemon 绝对路径；必须对应控制器内同一份 profile 数据 |
+| `REVIEW_MODEL_API_KEY` | Compose 预留传入控制器的示例凭据，模型池的 `api_key_env` 引用它时才使用；无默认密钥 |
+| 模型池 `api_key_env` 所指变量 | 选择该模型时读取；其他名称须自行注入控制器，未使用的模型不强制有凭据 |
+| 私有工具 `auth_header_env` 所指变量 | 每次调用时读取完整鉴权 header；须自行注入控制器 |
+
+Compose 固定 API_HOST=`0.0.0.0`、API_ROOT=`/data/jobs`、JOBS_VOLUME=`diagent-control-jobs`、PROFILES_DIR=`/data/profiles`，IMAGE 默认 `dios-diagent-task:dsh-dev`。资源、并发和上传等其余 CLI 变量使用上表默认值；需要修改时在 Compose override 的 `environment` 中配置，不会自动继承宿主同名变量。
 
 资源优先级为私有 profile 策略、部署默认值、固定默认值。Docker 使用 `--memory`、`--cpus`、`--pids-limit`；超时通过 `DIAGENT_TASK_TIMEOUT_MS` 交给执行器。协议相关容器变量固定为：
 
@@ -447,15 +635,29 @@ broker 接受经过本地授权的 `POST /v1/chat/completions`，以及配置宿
 
 ## 本地验证与平台限制
 
-```text
-npm run build
-npm run test:task-api
-npm run test:task
-npm test
+| 命令 | 验证范围与执行方 |
+| --- | --- |
+| `npm run build` | Node 24 TypeScript 编译 |
+| `node --test tests/task-api-docker-dood.test.mjs` | POSIX/Windows bind 翻译、命名卷目录与单文件、越界及非法配置、真实 CLI 冲突拒绝；不启动 Docker |
+| `node --test tests/task-api-control-runtime.test.mjs` | 在镜像复制清单的隔离目录导入 server；禁止从外部目录补依赖 |
+| `npm run test:task-api` | 独立 API、模型 broker、multipart、SSE/取消、Webhook/恢复、挂载与依赖 smoke；另含需 DSH 的 trace 运行时测试 |
+| `npm run test:task` / `npm test` | 一次性运行时回归 / 全量本地测试；需要完整开发依赖 |
+| `docker compose config` | 操作者核对三种服务装配、路径、实际卷名与回环端口；输出含凭据，勿公开 |
+| `docker compose build agent-control agent-task` | 操作者构建独立控制器及 sandbox；镜像内 smoke 验证导入及 Docker CLI |
+| `docker run --rm --entrypoint docker dios-diagent-control:dsh-dev --version` | 操作者验证静态 CLI 可执行；不要求连接 daemon |
+| `docker compose up -d agent-control` + 上述 curl 流程 | 操作者验证 Linux/Windows Docker Desktop 真实 socket、单文件挂载、上传、流、取消、恢复和产物 |
+| `.github/workflows/build-dsh-image.yml` | 操作者触发：构建 task-base/service/control；task 包含 `task-trace`；control 仅运行无 SDK 的控制平面文件，检查 CLI；三张均测试成功后才可手动发布 |
+
+CI 的 control 测试命令（挂载 `tests/` 到 `/app/tests`，不挂载宿主开发依赖或 dist）：
+
+```sh
+node --test tests/standalone-task-api.test.mjs tests/task-api-broker.test.mjs tests/task-api-multipart.test.mjs tests/task-api-stream-cancel.test.mjs tests/task-api-host-tools-resume.test.mjs tests/task-api-docker-dood.test.mjs tests/task-api-control-runtime.test.mjs
 ```
 
-控制平面容器部署使用 Linux 宿主或 Linux VM 内运行的控制器。AF_UNIX 路径在本实现限制为 104 字节，过长会明确报错；请缩短 `DIAGENT_TASK_API_ROOT`，不能通过更换容器内路径解决宿主 socket 长度。
+task 镜像覆盖 SDK 相关 trace；control 镜像只验证控制器的轨迹读取/SSE，不安装 SDK。三个 CI 测试标签为 `diagent-task:ci`、`diagent-service:ci`、`diagent-control:ci`，发布仓库为 `agent-task`、`agent-service`、`agent-control`，标签沿用 `dsh-<完整提交SHA>`。task 与 service 的 CI 文件列表按各自运行时分工，控制器测试归 control 步骤。
 
-嵌入调用者也可给 `TaskJobsOptions.brokerSocketDir` 指定短根目录：每任务整个协议目录放在该根目录的 `<id>/` 下并挂载到同一个容器协议路径，`<jobDir>/control` 仍创建但不存放该任务结果。重启必须保持相同选项，保留策略也需包含该目录。CLI 不提供该选项的环境变量。
+控制平面容器使用 Linux，包括 Windows Docker Desktop 的 Linux VM。AF_UNIX 路径在本实现限制为 104 字节，过长会明确报错；请缩短**控制器视角**的 `DIAGENT_TASK_API_ROOT`。默认 `/data/jobs/<UUID>/control/model.sock` 足够短；只更改 sandbox 内目标路径无效。
+
+嵌入调用者也可给 `TaskJobsOptions.brokerSocketDir` 指定短根目录：每任务整个协议目录放在该根目录的 `<id>/` 下并挂载到同一个容器协议路径，`<jobDir>/control` 仍创建但不存放该任务结果。启用 HOST_ROOT 或 JOBS_VOLUME 映射时，该目录也必须位于 `containerRoot` 内，否则启动任务会被拒绝。重启必须保持相同选项，保留策略也需包含该目录。CLI 不提供该选项的环境变量。
 
 Windows Node 的 IPC 使用 `\\.\pipe\...` 命名管道；测试以独立管道验证 broker，不将其视为 Linux 容器可挂载的 socket。普通文件路径在本机 Node 24 返回 `EACCES`，应在 Linux 环境验证真实镜像、socket 挂载、MCP 网络及容器资源限制。相关 IPC 行为见 [Node.js 官方文档](https://nodejs.org/download/release/v24.22.2/docs/api/net.html#ipc-support)。容器构建、部署和 CI 由操作者执行。

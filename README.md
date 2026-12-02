@@ -4,7 +4,7 @@ DiAgent 在 Docker 容器中运行智能体任务。本分支使用 TypeScript �
 
 下一阶段的共享执行、插件清单和两套默认配置见 [架构设计](docs/2026-11-diagent-dsh-architecture.md#基础与两种默认配置)。
 
-两张 DSH 镜像的版本发布、部署选择和回滚见 [镜像发布与 Reviewer 验收](docs/2026-11-reviewer-cutover.md)。
+任务与常驻 DSH 镜像的版本发布、部署选择和回滚见 [镜像发布与 Reviewer 验收](docs/2026-11-reviewer-cutover.md)；独立 `control` 镜像的部署与验证见 [控制平面](docs/control-plane.md)。
 
 ## Task 结果协议
 
@@ -69,13 +69,13 @@ npm ci --ignore-scripts
 npm run test:task
 ```
 
-本地运行时，先执行 `npm run build`，设置 `TASK_CONFIG` 指向一次性任务的 JSON/YAML 文件，再执行 `npm run task:dsh`。用 `docker compose build agent-task` 构建 `dios-diagent-task:dsh-dev`。两个 Compose 服务共用 `docker/agent-task-dsh/Dockerfile`，分别构建 `task-base` 和 `service` 目标。二者共用已裁剪的 `runtime`，仅安装最小系统工具，不含中文字体或 Python Office venv。旧 `task` 目标已移除；`office-task` 是 `task-base` 的轻量兼容别名，继承任务入口、权限为 `0700` 的 `/run/diagent` 和完整能力标签。原生 LibreOffice 及业务字体由下游业务镜像安装。
+本地运行时，先执行 `npm run build`，设置 `TASK_CONFIG` 指向一次性任务的 JSON/YAML 文件，再执行 `npm run task:dsh`。用 `docker compose build agent-task` 构建 `dios-diagent-task:dsh-dev`。三个 Compose 服务共用 `docker/agent-task-dsh/Dockerfile`：`agent-task` / `agent-service` / `agent-control` 分别构建 `task-base` / `service` / `control`，镜像名分别为 `dios-diagent-task:dsh-dev`、`dios-diagent-service:dsh-dev`、`dios-diagent-control:dsh-dev`。task 与 service 共用已裁剪的 `runtime`，不含中文字体或 Python Office venv；control 独立基于 Node 24，仅带控制器、yaml、Docker CLI 和 curl，不含 DSH、bubblewrap、Python 或 Git。旧 `task` 目标已移除；`office-task` 是 `task-base` 的轻量兼容别名，继承任务入口、权限为 `0700` 的 `/run/diagent` 和完整能力标签。原生 LibreOffice 及业务字体由下游业务镜像安装。
 
 `task-base` 与 `office-task` 声明以下 `org.hqit.diagent.*` 标签，值均为 `1`：`task-tool-selection`、`task-model-refresh`、`model-socket`、`task-subagents`、`task-subagent-resources`、`host-tools`、`custom-skills`。
 
 构建期 `docker/agent-task-dsh/prune-runtime.mjs` 精确移除 SDK 的 `office-kit`、`tool-office`、`skill-office` 注册及 WASM Office 包，保留协议依赖 `dsh-office-kit`。它还删除 `dsh-client-ui-*`、`dsh-web-frontend`、`dsh-web-app`、`dsh-experimental-*`、`dsh-cua*`、`dsh-acp-app`、`dsh-plugin-market`、`dsh-deepseek-chat-import`，顶层 `sherpa-onnx*`、`node-pty`，以及 `@deepseek-ai` 下递归的 `*.map`。运行文件和非白名单包保留。runtime 使用 BuildKit 只读挂载 build 的依赖，在同一个 `RUN` 层中复制并裁剪，避免被删内容留在镜像下层。注册不满足单次匹配或必需 Office 包缺失时构建立刻失败；依赖升级时需重新核查启动链路，详见 [运行时兼容性](docs/2026-11-task-runtime-compatibility.md)。
 
-本地全量验证使用 `npm test`，包含构建、Task、Service、独立 API 和裁剪脚本测试。单独验证裁剪使用 `node --test tests/prune-runtime.test.mjs`，只修改 `.cache` 内的临时 fixture；不要在开发用的 `node_modules` junction 上执行裁剪 CLI。CI 的 Task 镜像测试清单与 `npm run test:task` 一致，只读挂载 `tests/`、`schema/`、`workspace/`；裁剪脚本测试单独挂载脚本目录。真实 Linux 镜像构建和容器回归由操作者执行。
+本地全量验证使用 `npm test`，包含构建、Task、Service、独立 API 和裁剪脚本测试。单独验证裁剪使用 `node --test tests/prune-runtime.test.mjs`，只修改 `.cache` 内的临时 fixture；不要在开发用的 `node_modules` junction 上执行裁剪 CLI。CI 的 Task 镜像覆盖运行时与 `task-trace`，只读挂载 `tests/`、`schema/`、`workspace/`；control 镜像独立运行控制平面测试及 Docker CLI 检查，裁剪脚本测试单独挂载脚本目录。真实 Linux 镜像构建和容器回归由操作者执行。
 
 试点支持 OpenAI-compatible 模型、指定 Skills 与 Streamable HTTP MCP，保留配置的结果文件名和任务退出码。一次性任务的每轮模型请求仅在配置 `task.temperature` 时发送温度，范围为 0–2，允许显式 `0`；省略时由模型提供方决定。具名子 Agent 的存量配置、独立触发器及 Chat/SSE 按兼容基线验收。 [v0.1 兼容基线](docs/2026-11-diagent-v0.1-compatibility-baseline.md)
 
@@ -83,7 +83,7 @@ Task profile 关闭桌面展示和文件引用提示，不注入 Harness 身份�
 
 ### 独立任务 HTTP 接口
 
-独立任务控制平面的架构、安全边界、HTTP 接口、模型池、私有 profile 策略、容器资源限制和重启回收统一见 [控制平面文档](docs/control-plane.md)。本地运行需要 Node.js 24 和 Docker CLI；构建与定向验证使用 `npm run build` 和 `npm run test:task-api`。
+独立任务控制平面的架构、DooD 挂载、Linux / Windows Docker Desktop 部署、完整 curl 流程和环境变量统一以 [控制平面文档](docs/control-plane.md) 为准。操作者使用 `docker compose build agent-control agent-task` 构建容器方案；本地运行需要 Node.js 24 和 Docker CLI，构建与定向验证使用 `npm run build` 和 `npm run test:task-api`。
 
 启用 DiOS 的一次性任务受管推理后，DiOS 负责供应商鉴权，并在容器私有配置中提供 OpenAI 兼容代理地址和短期任务凭据。DiAgent 沿用现有 `models` 配置读取它。独立调度器可按上文为 profile 配置自己的模型网关。
 

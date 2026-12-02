@@ -8,7 +8,7 @@ import { createTaskDocker, validateTaskResources, type TaskDocker, type TaskReso
 import { parseResumeInput, parseTaskInput, TaskApiError } from './inputs.js';
 import { isTerminal, TaskJobs, type TaskJobsOptions } from './jobs.js';
 import { eventCursor, streamEvents, traceSnapshot } from './stream.js';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { readMultipart } from './multipart.js';
 import { loadModelPool } from './models.js';
 
@@ -154,14 +154,20 @@ if (import.meta.main) {
     ...(env.DIAGENT_TASK_TIMEOUT_MS === undefined ? {} : { timeoutMs: Number(env.DIAGENT_TASK_TIMEOUT_MS) }),
   };
   validateTaskResources(defaultResources);
+  const root = resolve(env.DIAGENT_TASK_API_ROOT || 'diagent-jobs');
+  const profiles = resolve(env.DIAGENT_TASK_PROFILES_DIR || 'diagent-task-profiles');
+  const docker = createTaskDocker(env.DIAGENT_TASK_IMAGE ?? '', env.DIAGENT_TASK_DOCKER_NETWORK, defaultResources, {
+    containerRoot: root, hostRoot: env.DIAGENT_TASK_HOST_ROOT, jobsVolume: env.DIAGENT_TASK_JOBS_VOLUME,
+    containerProfilesDir: profiles, hostProfilesDir: env.DIAGENT_TASK_HOST_PROFILES_DIR, profilesVolume: env.DIAGENT_TASK_PROFILES_VOLUME,
+  });
   const { server, jobs } = createTaskApiController({
-    root: env.DIAGENT_TASK_API_ROOT || 'diagent-jobs',
-    profiles: env.DIAGENT_TASK_PROFILES_DIR || 'diagent-task-profiles',
+    root,
+    profiles,
     token: env.DIAGENT_TASK_API_TOKEN ?? '',
     modelPool: env.DIAGENT_MODELS_CONFIG_PATH ? await loadModelPool(env.DIAGENT_MODELS_CONFIG_PATH) : undefined,
     maxUploadBytes: Number(env.DIAGENT_TASK_MAX_UPLOAD_BYTES ?? 100 * 1024 * 1024),
     maxConcurrency: Number(env.DIAGENT_TASK_MAX_CONCURRENCY ?? 8), defaultResources,
-  }, createTaskDocker(env.DIAGENT_TASK_IMAGE ?? '', env.DIAGENT_TASK_DOCKER_NETWORK, defaultResources));
+  }, docker);
   const port = Number(env.DIAGENT_TASK_API_PORT ?? 8001);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid DIAGENT_TASK_API_PORT');
   await jobs.reconcile();

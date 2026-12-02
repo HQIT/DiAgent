@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { createTaskApiController } from '../dist/task-api/server.js';
 
 async function fixture(run, extra = {}, policy = {}, task = {}) {
+  await mkdir('.cache', { recursive: true });
   const dir = await mkdtemp(resolve('.cache/task-api-stream-'));
   const profiles = join(dir, 'profiles');
   await mkdir(join(profiles, 'reviewer'), { recursive: true });
