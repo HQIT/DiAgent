@@ -1,14 +1,114 @@
 /** 回放两个独立 Task 进程使用同一个检查点。 */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { TaskResultProtocol, writeFailureResult } from '../dist/task/result-protocol.js';
+import { TaskConfigError } from '../dist/task/config.js';
 
 const exec = promisify(execFile);
+
+async function protocolFixture(context) {
+  await mkdir(resolve('.cache'), { recursive: true });
+  const directory = await mkdtemp(resolve('.cache/protocol-isolation-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const workspace = join(directory, 'workspace');
+  const control = join(directory, 'control');
+  await mkdir(workspace);
+  return { workspace, control, config: { workspace, subagents: [], logFile: 'task.log', resultFile: 'task_result.txt' } };
+}
+
+for (const suffix of ['', 'output']) {
+  test(`protocol accepts output inside its own directory: ${suffix || 'root'}`, async context => {
+    const { workspace, control, config } = await protocolFixture(context);
+    const protocol = await TaskResultProtocol.open({ DIAGENT_TASK_PROTOCOL_DIR: control },
+      { ...config, outputDir: join(control, suffix) });
+    await writeFile(join(protocol.runDirectory, 'private.txt'), 'protocol-owned');
+    await protocol.finish('completed', config, 'Done');
+    assert.deepEqual(JSON.parse(await readFile(join(control, 'result.json'), 'utf8')).artifacts, []);
+    assert.deepEqual(await readdir(workspace), []);
+  });
+}
+
+test('protocol rejects output outside both authorized directories', async context => {
+  const { workspace, control, config } = await protocolFixture(context);
+  await assert.rejects(TaskResultProtocol.open({ DIAGENT_TASK_PROTOCOL_DIR: control },
+    { ...config, outputDir: resolve(workspace, '../outside') }), TaskConfigError);
+});
+
+test('workspace output collects artifacts and tolerates a removed run directory', async context => {
+  const { workspace, control, config } = await protocolFixture(context);
+  const protocol = await TaskResultProtocol.open({ DIAGENT_TASK_PROTOCOL_DIR: control },
+    { ...config, outputDir: join(workspace, 'output') });
+  await writeFile(join(protocol.runDirectory, 'deliverable.txt'), 'artifact');
+  await protocol.finish('completed', config, 'Done');
+  assert.deepEqual(JSON.parse(await readFile(join(control, 'result.json'), 'utf8')).artifacts,
+    ['output/run-task/deliverable.txt']);
+  await rm(protocol.runDirectory, { recursive: true });
+  await protocol.finish('completed', config, 'Done');
+  assert.deepEqual(JSON.parse(await readFile(join(control, 'result.json'), 'utf8')).artifacts, []);
+});
+
+for (const mode of ['isolated', 'deleted', 'blocked-text', 'failed-blocked-text', 'shell-deleted']) {
+  test(`main preserves protocol status and steps with ${mode} output`, {
+    timeout: 60_000, skip: mode === 'shell-deleted' && process.platform !== 'linux',
+  }, async context => {
+    const { workspace, control } = await protocolFixture(context);
+    const outputDir = mode === 'isolated' ? control : join(workspace, 'output');
+    const runDirectory = join(outputDir, 'run-task');
+    let requests = 0;
+    let toolResults = '';
+    const server = createServer(async (request, response) => {
+      requests++;
+      let raw = '';
+      for await (const chunk of request) raw += chunk;
+      toolResults = JSON.stringify(JSON.parse(raw).messages.filter(message => message.role === 'tool'));
+      if (mode === 'deleted') await rm(runDirectory, { recursive: true, force: true });
+      if (mode.includes('blocked-text')) {
+        await mkdir(join(runDirectory, 'task_result.txt'), { recursive: true });
+        await rm(join(runDirectory, 'task.log'), { force: true });
+        await mkdir(join(runDirectory, 'task.log'));
+      }
+      if (mode === 'failed-blocked-text') { response.writeHead(400).end('Model rejected'); return; }
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const deleting = mode === 'shell-deleted' && requests === 1;
+      response.end('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1,
+        model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', ...(deleting ? {
+          tool_calls: [{ index: 0, type: 'function', id: 'delete-run', function: { name: 'shell',
+            arguments: JSON.stringify({ command: 'rm -rf output/run-task' }) } }],
+        } : { content: 'Done' }) }, finish_reason: deleting ? 'tool_calls' : 'stop' }],
+      }) + '\n\ndata: [DONE]\n\n');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    context.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+    const configPath = join(workspace, 'task.json');
+    await writeFile(configPath, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
+      provider: 'openai', model: 'fixture', base_url: `http://127.0.0.1:${server.address().port}/v1`,
+    } } }, task: { task: 'Inspect inputs', workspace, append_output_dir_hint: false } }));
+    const execution = exec(process.execPath, ['--disable-sigusr1', 'dist/task/main.js'], { timeout: 50_000, env: {
+      ...process.env, TASK_CONFIG: configPath, OUTPUT_DIR: outputDir, TRIGGER_MODE: 'once',
+      DIAGENT_TASK_PROTOCOL_DIR: control, DIAGENT_TASK_PAUSE_ON_LIMIT: 'false', DIAGENT_TASK_RESUME_SESSION: '',
+      DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_TIMEOUT_MS: '40000',
+      DIAGENT_TASK_MODEL_SOCKET: '', DIAGENT_TASK_MODEL_REFRESH_PATH: '',
+    } });
+    if (mode === 'failed-blocked-text') await assert.rejects(execution, error => error.code === 1);
+    else await execution;
+    const result = JSON.parse(await readFile(join(control, 'result.json'), 'utf8'));
+    assert.equal(result.status, mode === 'failed-blocked-text' ? 'failed' : 'completed');
+    assert.equal(result.steps, mode === 'shell-deleted' ? 2 : 1);
+    assert.equal(result.error_code, mode === 'failed-blocked-text' ? 'engine_error' : undefined);
+    assert.deepEqual(result.artifacts, []);
+    if (mode === 'isolated' || mode === 'deleted' || mode === 'shell-deleted') {
+      assert.equal(await readFile(join(runDirectory, 'task_result.txt'), 'utf8'), 'Done');
+      assert.match(await readFile(join(runDirectory, 'task.log'), 'utf8'), /complete/);
+    }
+    if (mode === 'shell-deleted') assert.match(toolResults, /exit_code: 0/);
+    if (mode === 'isolated') assert.deepEqual(await readdir(workspace), ['task.json']);
+  });
+}
 
 for (const surfaceOp of [undefined, 'append', { op: 'replace', startSeq: 17, endSeq: 17 }]) {
   test(`tool results only report executions for surfaceOp=${JSON.stringify(surfaceOp)}`, async context => {

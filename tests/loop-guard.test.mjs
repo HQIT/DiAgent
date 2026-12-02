@@ -5,14 +5,15 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { loadTaskConfig } from '../dist/task/config.js';
-import { runDshTask } from '../dist/dsh/task-runtime.js';
+import { DshTurnError, runDshTask } from '../dist/dsh/task-runtime.js';
+import { HarnessError } from '@deepseek-ai/dsh-llm';
 import { apply } from '../dist/dsh/plugins/loop-guard.js';
 
 function guard(config = {}) {
   const handlers = new Map();
   apply({ on(event, handler) { handlers.set(event, handler); } }, config);
   const agent = {};
-  return async (name, args, text = 'unchanged output', isError = false, owner = agent, parent = undefined) => {
+  const run = async (name, args, text = 'unchanged output', isError = false, owner = agent, parent = undefined) => {
     const execution = { agent: owner, name, arguments: args, token: {}, ...(parent === undefined ? {} : { parent }) };
     const decision = await (handlers.get('tools/pre-execute')?.(execution, async () => ({ kind: 'allow' }))
       ?? { kind: 'allow' });
@@ -26,7 +27,58 @@ function guard(config = {}) {
     return await (handlers.get('tools/post-execute')?.(execution, result, async () => ({ kind: 'accept' }))
       ?? { kind: 'accept' });
   };
+  run.request = (owner = agent, next = async () => ({ model: 'fixture' })) =>
+    handlers.get('agent/request')?.({ agent: owner, step: 1 }, next) ?? next();
+  return run;
 }
+
+test('consecutive denials trip only their agent before the next request', async () => {
+  const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 2 });
+  await run('inspect', {});
+  await run('inspect', {});
+  assert.equal((await run('inspect', {})).kind, 'deny');
+  await run.request();
+  assert.equal((await run('inspect', {})).kind, 'deny');
+  let requests = 0;
+  await assert.rejects(run.request(undefined, async () => { requests++; }),
+    error => error instanceof HarnessError && error.code === 'DIAGENT_LOOP_GUARD');
+  assert.equal(requests, 0);
+  assert.deepEqual(await run.request({}), { model: 'fixture' });
+});
+
+test('a non-denied top-level completion resets the denial counter', async () => {
+  const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 2 });
+  await run('inspect', {});
+  await run('inspect', {});
+  await run('inspect', {});
+  await run('edit', {}, 'new evidence');
+  await run('inspect', {});
+  await run('inspect', {});
+  assert.equal((await run('inspect', {})).kind, 'deny');
+  assert.deepEqual(await run.request(), { model: 'fixture' });
+  await run('inspect', {});
+  await assert.rejects(run.request(), error => error.code === 'DIAGENT_LOOP_GUARD');
+});
+
+test('nested completions cannot reset top-level denials', async () => {
+  const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 2 });
+  await run('inspect', {});
+  await run('inspect', {});
+  await run('inspect', {});
+  await run('bash', {}, 'ok', false, undefined, {});
+  await run('inspect', {});
+  await assert.rejects(run.request(), error => error.code === 'DIAGENT_LOOP_GUARD');
+});
+
+test('the default circuit breaker tolerates five denials and trips on the sixth', async () => {
+  const run = guard({ warnThreshold: 2, blockThreshold: 3 });
+  await run('inspect', {});
+  await run('inspect', {});
+  for (let count = 0; count < 5; count++) assert.equal((await run('inspect', {})).kind, 'deny');
+  assert.deepEqual(await run.request(), { model: 'fixture' });
+  await run('inspect', {});
+  await assert.rejects(run.request(), error => error instanceof HarnessError && error.code === 'DIAGENT_LOOP_GUARD');
+});
 
 test('incrementing filenames warn on the third result and block the fifth call', async () => {
   const run = guard();
@@ -223,7 +275,8 @@ test('changing either ping-pong output resets the alternating streak', async () 
   assert.equal(results[7].additionalContexts.length, 1);
 });
 
-test('real DSH emits loop context and denies execution through the tool pipeline', { timeout: 60_000 }, async context => {
+for (const stubborn of [false, true]) {
+test(`real DSH ${stubborn ? 'aborts ignored denials before another upstream request' : 'emits loop context and denies execution through the tool pipeline'}`, { timeout: 60_000 }, async context => {
   await mkdir(resolve('.cache'), { recursive: true });
   const directory = await mkdtemp(resolve('.cache/loop-guard-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -233,13 +286,14 @@ test('real DSH emits loop context and denies execution through the tool pipeline
     for await (const chunk of request) raw += chunk;
     requests.push(JSON.parse(raw));
     const number = requests.length;
-    const delta = number <= 5 ? { tool_calls: [{ index: 0, type: 'function', id: `read-${number}`, function: {
+    const toolCall = number <= (stubborn ? 6 : 5);
+    const delta = toolCall ? { tool_calls: [{ index: 0, type: 'function', id: `read-${number}`, function: {
       name: 'read', arguments: JSON.stringify({ file_path: join(directory, 'input.txt') }),
     } }] } : { content: 'Stopped repeating' };
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     response.write('data: ' + JSON.stringify({
       id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
-      choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: number <= 5 ? 'tool_calls' : 'stop' }],
+      choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: toolCall ? 'tool_calls' : 'stop' }],
     }) + '\n\n');
     response.end('data: [DONE]\n\n');
   });
@@ -249,15 +303,23 @@ test('real DSH emits loop context and denies execution through the tool pipeline
   const configPath = join(directory, 'task.json');
   await writeFile(configPath, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
     provider: 'openai', model: 'fixture', base_url: `http://127.0.0.1:${server.address().port}/v1`,
-  } } }, task: { task: 'Inspect inputs', workspace: directory } }));
+  } } }, task: { task: 'Inspect inputs', workspace: directory,
+    ...(stubborn ? { loop_guard: { max_consecutive_denies: 2 } } : {}) } }));
   const config = await loadTaskConfig({ TASK_CONFIG: configPath, DIAGENT_ENABLE_DIOS_EVENTS: 'false' });
-  const reply = await runDshTask(config, directory, AbortSignal.timeout(50_000), () => {}, {
+  const turnEvents = [];
+  const turn = runDshTask(config, directory, AbortSignal.timeout(50_000), () => {}, {
     home: join(directory, 'home'), sessionId: '11111111-1111-1111-1111-111111111111',
     resume: false, budgetMarker: join(directory, 'limit'),
+  }, event => { if (event.type === 'turn/end') turnEvents.push(event); });
+  if (stubborn) await assert.rejects(turn, error => {
+    assert.ok(error instanceof DshTurnError);
+    assert.equal(error.code, 'DIAGENT_LOOP_GUARD', JSON.stringify(turnEvents));
+    return true;
   });
-  assert.equal(reply, 'Stopped repeating');
+  else assert.equal(await turn, 'Stopped repeating');
   assert.equal(requests.length, 6);
   assert.match(JSON.stringify(requests[3].messages), /Loop guard/);
   assert.ok(requests[5].messages.some(message => message.role === 'tool'
     && message.tool_call_id === 'read-5' && /Loop guard/.test(JSON.stringify(message.content))));
 });
+}

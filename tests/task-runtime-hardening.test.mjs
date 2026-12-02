@@ -1,11 +1,12 @@
 /** 验证无界面任务在宿主、文件与模型边界的通用运行契约。 */
 import assert from 'node:assert/strict';
 import http, { createServer } from 'node:http';
-import { fork } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
+import { promisify } from 'node:util';
 import { EventEmitter, once } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdir, mkdtemp, readFile, rm, writeFile, symlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -16,7 +17,7 @@ import { apply as hostTools } from '../dist/dsh/plugins/host-tools.js';
 import { apply as fileScope } from '../dist/dsh/plugins/task-file-scope.js';
 import { loadTaskConfig } from '../dist/task/config.js';
 import { TaskResultProtocol } from '../dist/task/result-protocol.js';
-import { writeTaskProfile } from '../dist/dsh/profile.js';
+import { selectedSkillRoots, writeTaskProfile } from '../dist/dsh/profile.js';
 import { apply as modelRequest } from '../dist/dsh/plugins/model-request.js';
 
 async function hostFailure(context, body, status = 429) {
@@ -105,6 +106,76 @@ async function taskFixture(context, task = {}, model = {}) {
     DIAGENT_TASK_MODEL_SOCKET: join(directory, 'model.sock') });
   return { directory, workspace, skills, home, config };
 }
+
+test('protocol directory supplies the default output and explicit output settings win', async context => {
+  const { directory, workspace } = await taskFixture(context);
+  const configPath = join(directory, 'task.json');
+  const env = { TASK_CONFIG: configPath, DIAGENT_ENABLE_DIOS_EVENTS: 'false',
+    DIAGENT_TASK_PROTOCOL_DIR: join(directory, 'control') };
+  assert.equal((await loadTaskConfig(env)).outputDir, env.DIAGENT_TASK_PROTOCOL_DIR);
+  assert.equal((await loadTaskConfig({ ...env, OUTPUT_DIR: join(workspace, 'output') })).outputDir,
+    join(workspace, 'output'));
+  const raw = JSON.parse(await readFile(configPath, 'utf8'));
+  raw.task.output_dir = 'explicit';
+  await writeFile(configPath, JSON.stringify(raw));
+  assert.equal((await loadTaskConfig(env)).outputDir, join(workspace, 'explicit'));
+  assert.equal((await loadTaskConfig({ ...env, OUTPUT_DIR: join(directory, 'external-output') })).outputDir,
+    join(directory, 'external-output'));
+});
+
+test('profiles omit artifact hints when run files are outside the writable workspace', async context => {
+  const { config, home, directory } = await taskFixture(context, { subagents: [{
+    name: 'reviewer', description: 'Review inputs', prompt: 'Read inputs', tool_selection: { tool_ids: [] },
+  }] });
+  const profile = await writeTaskProfile(config, home, join(directory, 'control/run-task'));
+  assert.doesNotMatch(await readFile(profile, 'utf8'), /本次任务的文件产物请写到|本次任务的产物目录/);
+});
+
+for (const shell_guard of [null, [], false, { enabled: 'false' }, { typo: true }]) {
+  test(`invalid shell guard configuration is rejected: ${JSON.stringify(shell_guard)}`, async context => {
+    await assert.rejects(taskFixture(context, { shell_guard }), /task.shell_guard/);
+  });
+}
+
+test('shell guard configuration parses its explicit opt-out', async context => {
+  assert.deepEqual((await taskFixture(context, { shell_guard: { enabled: false } })).config.shellGuard, { enabled: false });
+});
+
+test('task shell guard protects authorized roots and is omitted on opt-out', async context => {
+  context.mock.property(process, 'platform', 'linux');
+  const { config, home, workspace, directory } = await taskFixture(context, {
+    read_only_paths: ['/inputs'], tool_selection: { tool_ids: ['shell'] },
+  });
+  const protocolDir = join(directory, 'protocol');
+  const rows = JSON.parse(await readFile(await writeTaskProfile({ ...config, protocolDir }, home, workspace), 'utf8'));
+  assert.deepEqual(rows.at(-1).insert.find(row => row.id === 'diagent-shell-guard').config,
+    { workspace, protectedRoots: [...config.readOnlyPaths, protocolDir] });
+  const disabled = JSON.parse(await readFile(await writeTaskProfile({ ...config, shellGuard: { enabled: false } }, home, workspace), 'utf8'));
+  assert.equal(disabled.at(-1).insert.find(row => row.id === 'diagent-shell-guard'), undefined);
+});
+
+test('shell guard protects selected skill views, original skill roots and extra snapshots once each', async context => {
+  const { config, home, workspace, skills, directory } = await taskFixture(context);
+  const selected = join(skills, 'guide');
+  const extra = join(directory, 'snapshot');
+  await mkdir(selected);
+  await writeFile(join(selected, 'SKILL.md'), '# Guide');
+  await selectedSkillRoots(skills, ['guide'], home);
+  context.mock.property(process, 'platform', 'linux');
+  const protocolDir = join(directory, 'protocol');
+  const rows = JSON.parse(await readFile(await writeTaskProfile({ ...config,
+    toolIds: ['skill', 'shell'], skillNames: ['guide'], extraSkillRoots: [extra],
+    readOnlyPaths: [selected, extra, protocolDir], protocolDir,
+  }, home, workspace), 'utf8'));
+  assert.deepEqual(rows.at(-1).insert.find(row => row.id === 'diagent-shell-guard').config.protectedRoots,
+    [join(home, 'selected-skills'), selected, extra, protocolDir]);
+});
+
+test('tasks without shell never install the shell guard', async context => {
+  context.mock.property(process, 'platform', 'linux');
+  const rows = await profileRows(context, { tool_selection: { tool_ids: [] } });
+  assert.equal(rows.at(-1).insert.find(row => row.id === 'diagent-shell-guard'), undefined);
+});
 
 function scopeGuard(workspace, readOnlyRoots = []) {
   const ctx = new Context();
@@ -422,6 +493,52 @@ test('loop_guard enabled false omits the task plugin', async context => {
   const rows = await profileRows(context, { loop_guard: { enabled: false } });
   assert.equal(rows.at(-1).insert.find(row => row.id === 'diagent-loop-guard'), undefined);
 });
+
+test('loop guard consecutive denial limit reaches the plugin', async context => {
+  const rows = await profileRows(context, { loop_guard: { max_consecutive_denies: 2 } });
+  assert.equal(rows.at(-1).insert.find(row => row.id === 'diagent-loop-guard').config.maxConsecutiveDenies, 2);
+});
+
+test('main publishes loop_detected with observed steps even when a pause marker exists', async context => {
+  const { directory, workspace } = await taskFixture(context, {
+    on_step_limit: 'pause', tool_selection: { tool_ids: [] }, recursion_limit: 3,
+  });
+  const hook = join(directory, 'turn-error-hook.mjs');
+  const runtimeUrl = new URL('../dist/dsh/task-runtime.js', import.meta.url).href;
+  // 在 DSH 调用边界注入稳定异常，让 CLI 错误映射与检查点竞争可在各平台验证。
+  const source = `import { writeFile } from 'node:fs/promises';
+    export class DshTurnError extends Error {
+      reason = 'error'; code = 'DIAGENT_LOOP_GUARD';
+    }
+    export async function runDshTask(config, runDirectory, signal, log, checkpoint, observe) {
+      await observe({ type: 'step/start' });
+      await observe({ type: 'step/start' });
+      await writeFile(checkpoint.budgetMarker, String(config.stepLimit + 1));
+      throw new DshTurnError('Task aborted by loop guard');
+    }`;
+  await writeFile(hook, `import { registerHooks } from 'node:module';
+    registerHooks({ load(url, context, next) {
+      return url === ${JSON.stringify(runtimeUrl)}
+        ? { format: 'module', source: ${JSON.stringify(source)}, shortCircuit: true } : next(url, context);
+    } });`);
+  const control = join(directory, 'control');
+  await assert.rejects(promisify(execFile)(process.execPath, ['--import', pathToFileURL(hook).href, 'dist/task/main.js'], {
+    timeout: 15000, env: { ...process.env, TASK_CONFIG: join(directory, 'task.json'),
+      OUTPUT_DIR: join(workspace, 'output'), DIAGENT_TASK_PROTOCOL_DIR: control,
+      DIAGENT_TASK_MODEL_SOCKET: '', DIAGENT_TASK_MODEL_REFRESH_PATH: '', DIAGENT_TASK_RESUME_SESSION: '',
+      DIAGENT_ENABLE_DIOS_EVENTS: 'false', TRIGGER_MODE: 'once' },
+  }), error => error.code === 1);
+  const result = JSON.parse(await readFile(join(control, 'result.json'), 'utf8'));
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error_code, 'loop_detected');
+  assert.equal(result.steps, 2);
+});
+
+for (const max_consecutive_denies of [null, 0, 129, 1.5, '2']) {
+  test(`loop guard rejects invalid denial limit: ${max_consecutive_denies}`, async context => {
+    await assert.rejects(taskFixture(context, { loop_guard: { max_consecutive_denies } }), /task.loop_guard/);
+  });
+}
 
 for (const loop_guard of [null, [], false, { enabled: 'false' }, { warn_threshold: 1 }, { warn_threshold: 128 },
   { warn_threshold: 2.5 }, { block_threshold: 2 }, { block_threshold: 129 }, { block_threshold: '5' },

@@ -1,6 +1,6 @@
 /** 为 Task 和 Chat 生成私有的 DSH profile，按入口保留既有能力规则。 */
 import { lstat, mkdir, readFile, readdir, realpath, stat, symlink, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isStreamableHttpTransport, TaskConfigError, taskFileTools, type TaskConfig } from '../task/config.js';
 import type { ChatHistoryMessage } from './plugins/chat-history.js';
@@ -269,6 +269,11 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
   // DSH 在原生 Windows 上提供 PowerShell，Linux 镜像才是本工具的交付环境。
   const hasShell = process.platform === 'linux' && (config.toolIds === undefined || config.toolIds.includes('shell'));
   if (hasShell) plugins.push(localPlugin('legacy-shell', config.toolIds && { bashDelegationOnly: true }));
+  if (hasShell && config.shellGuard?.enabled !== false) plugins.push(localPlugin('shell-guard', {
+    workspace: config.workspace,
+    protectedRoots: [...new Set([...authorizedSkillReadRoots, ...(config.extraSkillRoots ?? []),
+      ...(config.readOnlyPaths ?? []), ...(config.protocolDir ? [config.protocolDir] : [])])],
+  }));
   const hasFiles = config.toolIds === undefined || config.toolIds.some(id => taskFileTools.includes(id))
     || config.subagents.some(role => role.toolIds.some(id => taskFileTools.includes(id)));
   if (hasFiles) {
@@ -296,12 +301,16 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
     }
     selectedMcpTools = toolNames;
   }
-  const personaPrefix = config.appendOutputDirHint !== false
+  const outputPath = relative(config.workspace, runDirectory);
+  // 协议目录在 Shell 沙箱中只读，不能作为模型的文件交付位置。
+  const hintConfig = outputPath === '..' || outputPath.startsWith('..' + sep) || isAbsolute(outputPath)
+    ? { ...config, appendOutputDirHint: false } : config;
+  const personaPrefix = hintConfig.appendOutputDirHint !== false
     && (config.toolIds === undefined || config.toolIds.includes('shell') || config.toolIds.includes('write'))
     ? config.systemPrompt + '\n\n本次任务的文件产物请写到：' + runDirectory
     : config.systemPrompt;
   const namedSubagents = config.subagents.length
-    ? await namedSubagentProfile(config, home, personaPrefix, runDirectory) : undefined;
+    ? await namedSubagentProfile(hintConfig, home, personaPrefix, runDirectory) : undefined;
   if (namedSubagents) {
     plugins.push(...namedSubagents.plugins);
     plugins.push(localPlugin('task-agent-resources', {

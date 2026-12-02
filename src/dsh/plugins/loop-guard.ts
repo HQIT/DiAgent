@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import { createHash } from 'node:crypto';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, HarnessError, LlmError } from '@deepseek-ai/dsh-llm';
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -63,11 +63,11 @@ function outputSignature(content: ToolExecutionResult['content'], isError: boole
 }
 
 export const name = 'diagent-loop-guard';
-export const inject = ['tools'];
+export const inject = ['tools', 'agents'];
 
 /** 注册循环检测钩子；关闭时不保留历史，也不影响工具执行。 */
 export function apply(ctx: Context, config: {
-  enabled?: boolean; warnThreshold?: number; blockThreshold?: number;
+  enabled?: boolean; warnThreshold?: number; blockThreshold?: number; maxConsecutiveDenies?: number;
 } = {}): void {
   if (config.enabled === false) return;
   const warnThreshold = config.warnThreshold ?? 3;
@@ -76,6 +76,18 @@ export function apply(ctx: Context, config: {
   const cycleBlockThreshold = config.blockThreshold ?? Math.max(4, warnThreshold + 1);
   const histories = new WeakMap<Agent, ExecutionRecord[]>();
   const denied = new WeakSet<object>();
+  const consecutiveDenies = new WeakMap<Agent, number>();
+  const tripped = new WeakSet<Agent>();
+  const maxConsecutiveDenies = config.maxConsecutiveDenies ?? 6;
+  // 固定版本的 request payload 含 Agent；在下游调用前抛错，避免发送无效模型请求。
+  ctx.on('agent/request', async ({ agent }, next) => {
+    if (tripped.has(agent)) {
+      // DSH 0.2.2-rc.3 仅为 LlmError（HarnessError 子类）保留 turn/end 错误码。
+      const error = new HarnessError('Task aborted by loop guard after repeated ignored denials', 'DIAGENT_LOOP_GUARD');
+      throw LlmError.fromFailure(error, { cause: error });
+    }
+    return next();
+  }, { global: true });
   ctx.on('tools/pre-execute', async (execution, next) => {
     // 仅追踪模型直接发起的顶层工具调用，忽略 legacy-shell -> bash 等内部嵌套委派。
     if (execution.parent !== undefined) return next();
@@ -88,6 +100,11 @@ export function apply(ctx: Context, config: {
       && alternatingCount(history) >= cycleBlockThreshold * 2 - 1;
     if (repeats || alternates) {
       denied.add(execution.token);
+      if (execution.agent) {
+        const count = (consecutiveDenies.get(execution.agent) ?? 0) + 1;
+        consecutiveDenies.set(execution.agent, count);
+        if (count >= maxConsecutiveDenies) tripped.add(execution.agent);
+      }
       return { kind: 'deny', reason: 'Loop guard: repeated tool calls returned unchanged output. Try a different approach.' };
     }
     return next();
@@ -95,6 +112,7 @@ export function apply(ctx: Context, config: {
   ctx.on('tools/post-execute', async (execution, result, next) => {
     const downstream = await next();
     if (!execution.agent || execution.parent !== undefined || denied.has(execution.token)) return downstream;
+    consecutiveDenies.set(execution.agent, 0);
     const outputSig = outputSignature(result.content, result.isError);
     if (outputSig === undefined) {
       histories.delete(execution.agent);

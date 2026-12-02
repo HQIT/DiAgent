@@ -9,6 +9,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 文本副本写入失败只报告诊断，协议终态仍由执行结果决定。 */
+async function writeTaskFiles(runDirectory: string, logPath: string, log: string, resultPath?: string, result?: string): Promise<void> {
+  try {
+    await mkdir(runDirectory, { recursive: true });
+    if (resultPath !== undefined) await writeFile(resultPath, result ?? '', 'utf8');
+  } catch {
+    console.error('[error] Could not write task result text');
+  }
+  try {
+    await mkdir(runDirectory, { recursive: true });
+    await appendFile(logPath, log);
+  } catch {
+    console.error('[error] Could not append task log');
+  }
+}
+
 async function main(): Promise<void> {
   const config = await loadTaskConfig(process.env);
   // 一次性任务默认限时 30 分钟。Node.js 定时器的上限为有符号 32 位整数。
@@ -40,23 +56,24 @@ async function main(): Promise<void> {
       { traceStreamTokens: protocol?.traceStreamTokens, onTraceEvent: protocol?.observeTrace, sessionId: protocol?.traceSessionId },
     );
     signal.throwIfAborted();
-    await writeFile(resultPath, result, 'utf8');
-    await appendFile(logPath, [...events, '[complete] Task completed', ''].join('\n'));
+    await writeTaskFiles(runDirectory, logPath, [...events, '[complete] Task completed', ''].join('\n'), resultPath, result);
     await protocol?.finish('completed', config, result);
     process.stdout.write('[complete] ' + resultPath + '\n');
   } catch (error) {
     if (protocol && !signal.aborted && error instanceof DshTurnError && error.reason === 'error'
+        && error.code !== 'DIAGENT_LOOP_GUARD'
         && await protocol.pausedAt(config.stepLimit)) {
       await protocol.finish('paused', config);
-      await appendFile(logPath, [...events, '[pause] Task reached its step limit', ''].join('\n'));
+      await writeTaskFiles(runDirectory, logPath, [...events, '[pause] Task reached its step limit', ''].join('\n'));
       return;
     }
     const detail = errorMessage(signal.aborted ? signal.reason : error);
     const message = detail.replaceAll(config.model.apiKey, '[redacted]');
-    await appendFile(logPath, [...events, '[error] ' + message, ''].join('\n'));
-    await writeFile(resultPath, '任务执行失败：' + message + '\n', 'utf8');
+    await writeTaskFiles(runDirectory, logPath, [...events, '[error] ' + message, ''].join('\n'),
+      resultPath, '任务执行失败：' + message + '\n');
     const code = signal.aborted
       ? signal.reason instanceof Error && signal.reason.name === 'TimeoutError' ? 'timeout' : 'interrupted'
+      : error instanceof DshTurnError && error.code === 'DIAGENT_LOOP_GUARD' ? 'loop_detected'
       : detail === 'Task exceeded its configured step limit'
         || (error instanceof DshTurnError && error.code === 'DIAGENT_STEP_LIMIT') ? 'step_limit' : 'engine_error';
     await protocol?.finish('failed', config, '', code);
