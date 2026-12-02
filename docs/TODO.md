@@ -4,6 +4,18 @@
 
 v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次性任务和在线服务统一使用 DSH，旧镜像仅用于切换验证与回滚。
 
+## 控制平面分支合并与轨迹修复
+
+- [x] 将 `origin/rewrite/dsh-v0.1`（`c7612ac`，含 PR #15）合并至控制平面分支，保留双方功能与全部测试。Task 本地脚本与 CI 的完整 Node 参数逐字一致，同时包含 loop-guard、task-trace 和既有 API 测试，control 构建/测试/发布步骤保留。
+
+  2026-12-02 本地证据（Windows / Node 24.18.0）：`npm run build` 零错误；五个定向文件 **169 项，168 通过、1 项 Linux 专用跳过、0 失败/取消**（`.cache/pr16-merge-targeted.log`）；`npm run test:task-api` 最终 **322 项，321 通过、1 项 Unix 权限测试跳过、0 失败/取消**（`.cache/pr16-merge-task-api-final.log`）。控制平面显式写入原默认 100，独立 Task 默认仍为 200；已授权 HTTP 暂停模式映射为显式 `on_step_limit`，避免公共模板绕过授权或覆盖已批准暂停。三个兼容用例均先失败再通过，既有配置深比较保留并补齐显式字段，权威控制平面文档同步。
+
+  独立代码/HLD 评审通过。实际调用者为 TaskJobs 提交/恢复、loadTaskProfile/applyOverrides 和 Docker 配置边界；在原装配位置物化策略，未增加接口、策略层或运行依赖。控制平面隔离复制清单 smoke 独立 **1/1 通过**，PR #15 的配置/schema、循环守卫及相关测试与目标分支逐文件一致。`git diff --check` 与 tracked 文件冲突标记扫描通过。原 worktree 的 Git 元数据只读，合并与提交使用项目 `.cache/pr16-integration.git` 内的独立元数据；以 Git bundle 交付，原分支引用更新待父 Agent 执行。未推送，Linux task-base/control 镜像验收由父 Agent 执行。
+
+- [x] `TaskTrace.observe()` 在读取或删除调用关联前忽略非 append 工具结果替换事件。新增文件协议用例使用 `surfaceOp: { op: 'replace', startSeq: 17, endSeq: 17 }`，先复现多余 `tool_result`（`.cache/pr16-trace-surface-red.log`），再验证普通及显式 append 各记录一次、工具名与耗时有效、序号连续（`.cache/pr16-trace-surface-green.log`）。
+
+  最终验证（Windows / Node 24.18.0）：`npm run build` 零错误；指定五个文件 **170 项，169 通过、1 项 Linux 专用跳过、0 失败/取消**（`.cache/pr16-final-targeted.log`）；`npm run test:task-api` **323 项，322 通过、1 项 Unix 权限测试跳过、0 失败/取消**（`.cache/pr16-final-task-api.log`）。独立代码/HLD 评审均通过并各自复跑新用例 **1/1 通过**。实际调用链为 runDshTurn 全会话树通知 → TaskResultProtocol.observeTrace → TaskTrace.observe；进度与轨迹各自保留同等过滤，无需为单行判定增加模块或策略抽象。`git diff --check` 和 tracked 文件冲突标记扫描通过。未修改开发 `node_modules`，未推送或执行 Docker；父 Agent 仍需导入隔离提交并完成 Linux task-base/control 镜像验收。本机自动 SSH 签名引用的公钥不存在，两个隔离本地提交仅按命令关闭签名，未修改全局配置。
+
 ## 下一步 · DiOS 任务反馈与执行轨迹
 
 - [ ] 从 DiOS 事件日志和活动总览打开同一份任务详情，按任务 ID 查到当前状态、成功结果、失败原因及本次执行已登记的产物。界面刷新后仍可查看终态。
@@ -12,7 +24,7 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 镜像交付
 
-- [x] 收口 `task-base` / `service` 双纯净底座，`office-task` 作为继承完整任务能力的兼容别名。构建期裁掉 WASM Office、经运行时依赖核查可移除的 UI/实验包及 source maps；保留 SDK 协议和 CLI 启动依赖。临时 fixture 对 `pruneRuntime(rootDir)` 的逐项红绿、本地构建与全量测试、独立代码/HLD 评审均完成。CI 保留 `diagent-task:ci` / `diagent-service:ci` 测试标签及 `agent-task` / `agent-service` 发布仓库，Task 测试清单与 `test:task` 完全一致。
+- [x] 收口 `task-base` / `service` 双纯净底座，`office-task` 作为继承完整任务能力的兼容别名。构建期裁掉 WASM Office、经运行时依赖核查可移除的 UI/实验包及 source maps；保留 SDK 协议和 CLI 启动依赖。临时 fixture 对 `pruneRuntime(rootDir)` 的逐项红绿、本地构建与全量测试、独立代码/HLD 评审均完成。CI 保留 `diagent-task:ci` / `diagent-service:ci` 测试标签及 `agent-task` / `agent-service` 发布仓库，当时的 Task 测试清单与本地脚本一致；当前三目标分工见 [控制平面](control-plane.md)。
 
   独立代码与 HLD 评审通过，无剩余阻塞。两路均指出跨层删除不能减少下载体积，runtime 因此使用 BuildKit 只读挂载 build，在同一 `RUN` 中复制并裁剪依赖。`pruneRuntime(rootDir)` 由 Docker 构建 CLI 与临时 fixture 共用；`runtime` 由两种入口共用，`office-task` 直接继承任务入口与标签。没有第二套裁剪策略调用者，不引入 Strategy、Factory 或注册表，避免额外接口与配置成本。静态启动依赖、生产 `ajv`、Task 测试清单完全一致及只读挂载均已复核；裁剪后 Linux 运行证据仍待补齐。
 
@@ -31,7 +43,7 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 - [ ] 在 GitHub Actions 运行发布工作流并登记两个仓库 digest。工作流需由仓库操作者执行。
 - [ ] 让目标环境分别按 digest 选择 task 和 service，走现有 [Reviewer 切换与回滚验收](2026-11-reviewer-cutover.md)，并验证常驻容器实际使用的镜像和回滚。两类镜像可独立切换，常驻服务切换还需满足下方兼容项。
 
-## 当前 ticket
+## 当前工作
 
 - [x] 压缩事件去重、压缩阈值配置、显式步数暂停/失败与通用循环守卫。按 `observe` 文件协议、配置/schema、生成 profile 和 Cordis 工具执行钩子逐项红绿验证；未注入步数倒计时或收尾提示，未修改开发依赖目录。Linux 容器复验及提交发布由操作者执行。
 
@@ -83,10 +95,10 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 - [x] 为宿主已批准的具名业务工具提供原生 DSH 桥接，使用真实调用标识与取消信号，通过受管模型代理访问宿主。显式部署开关与工具名单生效，不放开普通 MCP 或子 Agent 检查点。SDK 八项回归通过，含真实两个进程恢复已完成宿主调用、外部提交一次、401 不重试和最坏 JSON 转义。代码与 HLD 独立审查通过；宿主修复 schema 冻结和交付前未决调用核对。验证使用现有镜像加编译代码，正式服务、发布和目标部署待验收。宿主范围见 llm-agent 的 `docs/office-capability-parity.md`。
 - [x] 为宿主固化的只读自定义技能包增加受管额外技能根，与已选镜像技能共同发现。配置须有部署开关、显式 skill 授权，禁止与具名子 Agent 共享。SDK 三项回归通过，含真实 DSH 读取授权技能；代码与 HLD 双审通过。宿主修复 profile 白名单、frontmatter 同名及 kebab-case、内置名字冲突、安全执行位与恢复冻结；Linux 14 项快照回归及真实 Docker 只读挂载通过。现有镜像加编译代码运行完整 Task 标准名单 33 项通过；尚未发布镜像或验证目标服务。
-- [ ] 操作者将 `tests/task-host-tools.test.mjs` 和 `tests/task-custom-skills.test.mjs` 加入镜像 CI 的显式测试名单，发布包含新协议的镜像并登记宿主工具及自定义技能能力标签；标准 `test:task` 已包含这两个文件。
+- [ ] 镜像 CI 已包含 `tests/task-host-tools.test.mjs` 与 `tests/task-custom-skills.test.mjs`；操作者仍需发布镜像并登记宿主工具及自定义技能能力标签。
 
 - [x] 为一次性任务的工具开始与结束事件保留有限长、白名单字符的调用标识，保留版本和既有字段，不写入原始工具参数。现有 runtime 镜像内的 DSH 0.2.2-rc.3 加本地编译代码挂载验证三个协议用例通过，含乱序完成、标识过滤和真实跨进程暂停恢复。代码与 HLD 独立评审通过，已修复干净目录初始化和标准测试入口遗漏；代码 reviewer 在全新 cwd 独立复验两个工具用例通过。一次 HLD 复验在 DSH 初始化阶段 10 秒超时，重跑三项通过。尚未发布新镜像或验证目标部署。
-- [ ] 操作者将新增 `tests/task-tool-events.test.mjs` 同步到镜像 CI 的显式测试名单，并发布包含该协议的新镜像。`npm run test:task` 已纳入新测试，现有镜像依赖加编译代码挂载运行完整名单 22 项通过；宿主对旧无标识协议只兼容串行，并行明确拒绝。
+- [ ] 镜像 CI 已包含 `tests/task-tool-events.test.mjs`，操作者仍需发布包含该协议的新镜像。`npm run test:task` 已纳入新测试，现有镜像依赖加编译代码挂载运行完整名单 22 项通过；宿主对旧无标识协议只兼容串行，并行明确拒绝。
 
 - [x] 保留任务模型配置声明的图片输入能力。Linux Node 24 的 20 项一次性任务回归通过，覆盖图片声明、文本默认行为，以及托管模型桥对超过 1 MiB 的图文请求的转发。代码与设计评审确认配置解析和 DSH profile 共用现有链路，网关与任务代理的图文请求上限均为 32 MiB。已验证 DiOS 中的 `deepseek-flash` 接收普通文本和图片，Office A/B 使用包含此改动的本地镜像。
 
@@ -184,3 +196,23 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 - `DIAGENT_ENABLE_DIOS_EVENTS=false` 可关闭一次性任务的 `publish_event`。红绿测试覆盖工具从模型列表移除、工作区 `.env` 无法改回启用、DiOS 零请求和非法值报错。双评审确认该开关适合在 profile 装配时处理，MCP 保持独立装配。
 - `publish_event` 的代码评审发现自定义来源规则的字面方括号与 Python `fnmatch` 不兼容，已用红测复现并修复。倒序字符范围继续拒绝。另补了目录已注册且来源匹配、但来源未开放该类型时零次提交的覆盖。
 - `publish_event` 的 HLD 评审确认沿用 Cordis 插件接口。后续 Chat 可直接复用插件，届时按实际调用提取公共装配逻辑，各入口仍按各自的工具选择规则启用。DiOS 负责审批、去重与派发。
+
+## 独立任务控制平面
+
+- [x] 容器化控制器的本地实现与验收完成：基于 `167979b` 完成 DooD bind 路径翻译、jobs/profile 命名卷子路径、启动配置互斥校验、独立 `control` 镜像、Compose 与三目标 CI。权威部署及 HTTP 契约统一见 [控制平面](control-plane.md)；README 与 AGENTS.md 已同步。开工约定为逐行为 TDD，Docker 构建、部署和发布由操作者执行。
+
+  2026-12-02 本地证据（Windows / Node **24.22.1**）：POSIX bind 翻译先失败再通过；越界路径 6 项先报告缺少异常，再通过；目录和单文件命名卷参数先失败再通过；非法映射与输入校验先出现 39 个失败，再全部通过；真实 server CLI 的两组冲突先超时未拒绝，再在监听前退出。新增挂载文件 **57/57 通过**；独立依赖闭包 smoke **1/1 通过**，仅复制 task-api、bearer-token、task/config 和 yaml 并阻止从外部补依赖，未引入 DSH 运行依赖。
+
+  `npm.cmd run build` 零 TypeScript 错误；最终 `npm.cmd run test:task-api` **319 项，318 通过、1 项 Unix 权限测试平台跳过、0 失败、0 取消**（`.cache/control-container-api-final.log`）。代码评审发现 SSE fixture 缺少 `.cache` 初始化，已在干净 cwd 复现 ENOENT，补齐后该文件 **66/66 通过**（`.cache/control-cold-red.log`、`.cache/control-cold-green.log`）。HLD 评审发现 Windows Compose 客户端与 Linux daemon 来源不能共用盘符路径，已分离 `DIAGENT_CONTROL_PROFILES_PATH` 与 `DIAGENT_TASK_HOST_PROFILES_DIR` 并修正文档。
+
+  两路最终独立评审均通过，各自复跑新增文件 **58/58 通过**，无剩余实现阻塞。实际调用者为 server 环境装配、TaskJobs 的提交/恢复与 Docker 参数边界；TaskMountMapping 只保存部署数据，四个挂载复用同一套校验与生成逻辑，不增加 Strategy、Repository 或注册表。编译产物与隔离 smoke 确认 trace 类型导入已擦除，运行时仅依赖 yaml。YAML 解析、原 task/service Compose 配置逐字段一致、实际卷名与三目标 CI 清单检查通过；`git diff --check` 和全仓调试输出/会话代号扫描通过。未执行 Docker 构建、容器部署、CI、提交或推送；本轮未重跑历史 `test:task` / `npm test` 超时项。
+
+- [x] 已实现部署模型池、私有 profile 策略、每任务 broker、协议目录、资源隔离、并发限制、健康检查和重启回收。Windows Node 24 本地构建及接口回归通过，代码/HLD 独立评审通过。停止失败的孤儿继续占槽并扫描重试，凭据不落任务磁盘；沿用 TaskDocker、TaskJobs 与 brokerFactory 边界，无额外注册表或存储抽象。
+
+- [x] 已实现二进制 multipart 流式上传、profile 约束的请求覆盖、全会话树 Trace 与可选 Token、可续传 SSE、轨迹下载和幂等取消。Windows Node 24 的历史全量验收 **414 项，395 通过、19 平台跳过、0 失败、0 取消**（`.cache/control-plane-stage-full.log`）；代码/HLD 评审及末轮游标、取消竞争与继承 Token 策略复核通过。当前接口回归证据见上方最新记录。
+
+- [x] 已实现私有 Webhook、耐久幂等账本与显式授权的检查点暂停/恢复。新增宿主工具/恢复测试 **107/107 通过**，代码/HLD 独立评审通过；覆盖跨段 usage、账本重开、未知变更保护、超时/取消、凭据、重定向拒绝和镜像校验。broker 关闭等待 handler 与账本收尾，恢复新段重置流文件。当前接口回归包含这些用例。
+
+- [ ] 历史全量本地验收的未解项：既有 `tests/dsh-task.test.mjs:431` 综合用例触及 120 秒上限。此前 `npm.cmd run test:task` 为 **371 项，363 通过、7 跳过、1 取消**，`npm.cmd test` 为 **521 项，501 通过、19 跳过、1 取消**，均 0 失败但退出码 1；不能记为全绿。日志为 `.cache/host-resume-task-final.log`、`.cache/host-resume-full-final.log`。该用例直接运行 task/main，不经过控制平面；原因尚未定位，未改测试时限。
+
+- [ ] 操作者验收真实 Linux Docker 与 Windows Docker Desktop：构建 control/task-base，验证单文件 volume-subpath、原生 AF_UNIX socket 和断网任务推理、Windows profile bind/命名卷、MCP 网络、资源限制、上传字节、SSE 两种视图、下载、取消 stop/rm、暂停/恢复及重启回收。CI 在独立 control 镜像内运行控制平面测试并检查 Docker CLI，task 镜像运行 SDK Trace 回归；发布 task/service/control 三张镜像后记录 digest。本文本地检查不替代这些实测。

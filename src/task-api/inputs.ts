@@ -1,4 +1,6 @@
 /** 校验外部任务输入与产物的相对路径。 */
+import type { TraceLevel } from '../task/trace.js';
+import { modelAliasPattern, parseModelOverride } from './models.js';
 /** 可作为 HTTP 响应公开的错误。消息只包含调用方可见的详情。 */
 export class TaskApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -23,18 +25,62 @@ export function isMissingPath(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
-export interface TaskInput {
+export interface TaskOverrides {
+  pause_on_limit?: boolean;
+  tool_ids?: string[];
+  recursion_limit?: number;
+  max_tool_rounds?: number;
+  timeout_ms?: number;
+  trace_level?: TraceLevel;
+  trace_stream_tokens?: boolean;
+}
+export interface TaskInput extends TaskOverrides {
   profile: string;
   prompt: string;
   files: Record<string, string>;
+  model?: string | Record<string, unknown>;
 }
 
 /** 提取提交参数。输入文件只写入工作区根目录，非法输入返回 HTTP 400。 */
 export function parseTaskInput(data: unknown): TaskInput {
-  if (!isObject(data) || Object.keys(data).some(key => !['profile', 'prompt', 'files'].includes(key))) {
+  if (!isObject(data) || Object.keys(data).some(key => !['pause_on_limit', 'profile', 'prompt', 'files', 'model', 'tool_ids', 'recursion_limit', 'max_tool_rounds', 'timeout_ms', 'trace_level', 'trace_stream_tokens'].includes(key))) {
     throw new TaskApiError(400, 'Expected profile, prompt and optional files');
   }
+  const overrides: TaskOverrides = {};
+  if (data.pause_on_limit !== undefined) {
+    if (typeof data.pause_on_limit !== 'boolean') throw new TaskApiError(400, 'Invalid pause_on_limit');
+    overrides.pause_on_limit = data.pause_on_limit;
+  }
+  if (data.tool_ids !== undefined) {
+    if (!Array.isArray(data.tool_ids) || data.tool_ids.length > 64
+        || data.tool_ids.some(id => typeof id !== 'string' || !id.trim() || id === 'office')
+        || new Set(data.tool_ids).size !== data.tool_ids.length) throw new TaskApiError(400, 'Invalid tool_ids');
+    overrides.tool_ids = [...data.tool_ids];
+  }
+  for (const key of ['recursion_limit', 'max_tool_rounds', 'timeout_ms'] as const) {
+    const value = data[key];
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || (value as number) < (key === 'timeout_ms' ? 1000 : 1)
+        || (key === 'timeout_ms' && (value as number) > 2_147_483_647)) throw new TaskApiError(400, 'Invalid ' + key);
+    overrides[key] = value as number;
+  }
+  if (data.trace_level !== undefined) {
+    if (typeof data.trace_level !== 'string' || !['off', 'standard', 'full'].includes(data.trace_level)) throw new TaskApiError(400, 'Invalid trace_level');
+    overrides.trace_level = data.trace_level as TraceLevel;
+  }
+  if (data.trace_stream_tokens !== undefined) {
+    if (typeof data.trace_stream_tokens !== 'boolean') throw new TaskApiError(400, 'Invalid trace_stream_tokens');
+    overrides.trace_stream_tokens = data.trace_stream_tokens;
+  }
+  if (overrides.trace_level === 'off' && overrides.trace_stream_tokens) throw new TaskApiError(400, 'Token trace requires an enabled trace level');
   const { profile, prompt, files = {} } = data;
+  if (data.model !== undefined) {
+    if (typeof data.model === 'string') {
+      if (!modelAliasPattern.test(data.model)) throw new TaskApiError(400, 'Invalid model alias');
+    } else {
+      parseModelOverride(data.model);
+    }
+  }
   if (typeof profile !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) || !isPathSegment(profile)) {
     throw new TaskApiError(400, 'Invalid profile name');
   }
@@ -51,5 +97,23 @@ export function parseTaskInput(data: unknown): TaskInput {
     names.add(folded);
     entries.push([name, content]);
   }
-  return { profile, prompt, files: Object.fromEntries(entries) };
+  return { ...overrides, profile, prompt, files: Object.fromEntries(entries), ...(data.model === undefined ? {} : { model: data.model as string | Record<string, unknown> }) };
+}
+
+export interface TaskResumeInput {
+  recursion_limit?: number;
+  timeout_ms?: number;
+  model?: string | Record<string, unknown>;
+}
+
+/** 恢复只开放预算和新模型授权；空请求沿用非机密任务选项。 */
+export function parseResumeInput(data: unknown): TaskResumeInput {
+  if (data === undefined) return {};
+  if (!isObject(data) || Object.keys(data).some(key => !['recursion_limit', 'timeout_ms', 'model'].includes(key))) {
+    throw new TaskApiError(400, 'Expected optional recursion_limit, timeout_ms and model');
+  }
+  const parsed = parseTaskInput({ ...data, profile: 'resume', prompt: 'resume' });
+  return { ...(parsed.recursion_limit === undefined ? {} : { recursion_limit: parsed.recursion_limit }),
+    ...(parsed.timeout_ms === undefined ? {} : { timeout_ms: parsed.timeout_ms }),
+    ...(parsed.model === undefined ? {} : { model: parsed.model }) };
 }

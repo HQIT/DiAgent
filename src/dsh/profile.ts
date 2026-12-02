@@ -240,7 +240,7 @@ async function namedSubagentProfile(config: TaskConfig, home: string, personaPre
  * @returns 启动 DSH 时加载的补丁路径。
  * @throws TaskConfigError 指定的 Skill 不可用，或 MCP 配置无效。
  */
-export async function writeTaskProfile(config: TaskConfig, home: string, runDirectory: string, budgetMarker?: string): Promise<string> {
+export async function writeTaskProfile(config: TaskConfig, home: string, runDirectory: string, budgetMarker?: string, traceStreamTokens = false): Promise<string> {
   const hasSkill = config.toolIds === undefined || config.toolIds.includes('skill');
   const primarySkillRoots = !hasSkill ? []
     : config.skillNames.length === 0 ? (config.subagents.length || config.extraSkillRoots?.length ? [] : [config.skillsDir])
@@ -262,6 +262,7 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
     throw new TaskConfigError('task.tool_selection mcp requires at least one configured MCP server');
   }
   const plugins: object[] = [...mcpPlugins];
+  if (traceStreamTokens) plugins.push(localPlugin('task-trace-stream'));
   if (config.hostTools?.length) plugins.push(localPlugin('host-tools', {
     url: new URL('/tools/call', config.model.baseURL).href, grant: config.model.apiKey, tools: config.hostTools,
   }));

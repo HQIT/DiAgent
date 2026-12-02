@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { taskMutatingFileTools, type TaskConfig } from '../task/config.js';
 import { openTaskModelBridge } from '../task/model-bridge.js';
 import { writeTaskProfile } from './profile.js';
+import type { TraceEventInfo } from '../task/trace.js';
 import { textDeltaRecord } from './plugins/chat-stream.js';
 
 /** 可恢复的运行由调度器持有 home，并固定会话 ID。 */
@@ -39,6 +40,7 @@ export async function runDshTask(
   log: (message: string) => void,
   checkpoint?: PersistentDshTurn,
   onTaskEvent?: (event: SessionEvent) => Promise<void>,
+  trace: { traceStreamTokens?: boolean; onTraceEvent?: (info: TraceEventInfo) => Promise<void>; sessionId?: string } = {},
 ): Promise<string> {
   const managedModel = config.managedModelSocket || config.managedModelRefresh;
   await using bridge = managedModel ? await openTaskModelBridge(config.model, {
@@ -48,8 +50,9 @@ export async function runDshTask(
   const execution = bridge ? { ...config, model: bridge.model } : config;
   const writesWorkspace = config.toolIds === undefined || config.toolIds.some(id => id === 'shell' || taskMutatingFileTools.includes(id))
     || config.subagents.some(role => role.toolIds.some(id => taskMutatingFileTools.includes(id)));
-  return await runDshTurn(execution, home => writeTaskProfile(execution, home, runDirectory, checkpoint?.budgetMarker), signal, log, {
+  return await runDshTurn(execution, home => writeTaskProfile(execution, home, runDirectory, checkpoint?.budgetMarker, trace.traceStreamTokens), signal, log, {
     checkpoint,
+    ...trace,
     onTaskEvent,
     dshBin: bridge ? fileURLToPath(new URL('./task-child.js', import.meta.url)) : undefined,
     toolEnv: {
@@ -67,7 +70,10 @@ export async function runDshTurn(
   writeProfile: (home: string) => Promise<string>,
   signal: AbortSignal,
   log: (message: string) => void,
-  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, onTaskEvent }: {
+  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, onTaskEvent, onTraceEvent, sessionId: requestedSessionId }: {
+    traceStreamTokens?: boolean;
+    sessionId?: string;
+    onTraceEvent?: (info: TraceEventInfo) => Promise<void>;
     toolEnv?: Pick<NodeJS.ProcessEnv, 'DIOS_API' | 'DIAGENT_EVENT_ACCESS_TOKEN' | 'GIT_PLATFORM_TOKEN'>;
     permissionMode?: 'workspace-write' | 'read-only';
     dshBin?: string;
@@ -113,7 +119,7 @@ export async function runDshTurn(
     try {
       await harness.start();
       signal.throwIfAborted();
-      const sessionId = checkpoint?.sessionId ?? randomUUID();
+      const sessionId = checkpoint?.sessionId ?? requestedSessionId ?? randomUUID();
       if (checkpoint?.resume) await harness.resumeSession(sessionId);
       const subscription = harness.client.subscribeSessionTree(sessionId);
       try {
@@ -135,6 +141,7 @@ export async function runDshTurn(
           if (notification.method !== 'session.event') continue;
 
           const event = validatedSessionEvent(notification.params.event);
+          await onTraceEvent?.({ sessionId: String(notification.params.sessionId), isRoot: notification.params.sessionId === sessionId, event });
           if (event.type === 'step/start') {
             steps += 1;
             if (!checkpoint && steps > config.stepLimit) throw new Error('Task exceeded its configured step limit');

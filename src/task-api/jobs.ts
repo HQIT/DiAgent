@@ -1,80 +1,327 @@
-/** 将任务描述与容器可写的工作区隔离，并用 Docker 状态恢复未完成任务。 */
+/** 编排任务协议、模型授权、并发槽位与持久化回收；状态目录由单进程独占。 */
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import type { ContainerState, TaskDocker } from './docker.js';
-import { isMissingPath, TaskApiError, type TaskInput } from './inputs.js';
-import { loadTaskProfile } from './profiles.js';
+import { validateTaskResources, type ContainerState, type TaskDocker, type TaskResourceLimits } from './docker.js';
+import { isMissingPath, isObject, TaskApiError, type TaskInput, type TaskResumeInput, type TaskOverrides } from './inputs.js';
+import { loadTaskProfile, type LoadedTaskProfile } from './profiles.js';
+import { HostToolLedger } from './host-tools.js';
+import { openTaskBroker, type TaskBroker, type TaskUsage } from './broker.js';
+import type { StagedFile } from './multipart.js';
+import type { ModelPool } from './models.js';
 
 export interface TaskRecord {
+  pause_on_limit?: boolean;
+  trace_level?: import('../task/trace.js').TraceLevel;
+  trace_stream_tokens?: boolean;
   id: string;
   profile: string;
-  status: 'starting' | 'running' | 'completed' | 'failed';
+  status: 'starting' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
   created_at: string;
   finished_at?: string;
   exit_code?: number;
+  steps?: number;
+  summary?: string;
+  error_code?: string;
   error?: string;
+  checkpoint_ref?: string;
+  usage?: TaskUsage;
 }
-
 interface StoredJob {
-  record: TaskRecord;
-  cleanupPending?: boolean;
+  record: TaskRecord; usesBroker?: boolean; cleanupPending?: boolean; stopPending?: boolean;
+  pauseOnLimit?: boolean;
+  image?: string;
+  imageId?: string;
+  modelSource?: LoadedTaskProfile['modelSource'];
+  taskOptions?: Omit<TaskOverrides, 'pause_on_limit'>;
+  priorUsage?: TaskUsage;
+}
+const checkpointPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+function addUsage(prior: TaskUsage | undefined, segment: TaskUsage | undefined): TaskUsage | undefined {
+  if (!prior) return segment;
+  if (!segment) return prior;
+  return { model_requests: prior.model_requests + segment.model_requests, prompt_tokens: prior.prompt_tokens + segment.prompt_tokens,
+    completion_tokens: prior.completion_tokens + segment.completion_tokens, total_tokens: prior.total_tokens + segment.total_tokens };
+}
+export interface TaskJobsOptions {
+  modelPool?: ModelPool;
+  maxConcurrency?: number;
+  defaultResources?: TaskResourceLimits;
+  brokerFactory?: typeof openTaskBroker;
+  /** 每任务在短根目录下独占协议目录，保持 socket 与协议的挂载一致。 */
+  brokerSocketDir?: string;
+  enableBroker?: boolean;
 }
 
-/** 判断容器是否已结束并允许读取产物。 */
+/** 暂停结束当前容器段，允许读产物并释放槽位。 */
 export function isTerminal(job: TaskRecord): boolean {
-  return job.status === 'completed' || job.status === 'failed';
+  return ['paused', 'completed', 'failed', 'cancelled'].includes(job.status);
 }
 
-/** 持久化任务并与 Docker 同步状态。同一个状态目录由单个控制器使用。 */
+/** 提交串行预留并发槽位，状态查询按任务合并。 */
 export class TaskJobs {
   readonly #busy = new Map<string, Promise<TaskRecord>>();
+  readonly #active = new Set<string>();
+  readonly #brokers = new Map<string, TaskBroker>();
+  readonly #usesBroker = new Set<string>();
+  readonly #needsStop = new Set<string>();
+  readonly #launching = new Set<string>();
+  readonly #launchWait = new Map<string, Promise<void>>();
+  readonly #launchFinished = new Map<string, () => void>();
   readonly #root: string;
   readonly #profiles: string;
+  readonly maxConcurrency: number;
+  #submissions: Promise<unknown> = Promise.resolve();
+  #sweep?: NodeJS.Timeout;
+  #sweeping = false;
+  #closed = false;
 
-  constructor(root: string, profiles: string, private readonly docker: TaskDocker) {
+  constructor(root: string, profiles: string, private readonly docker: TaskDocker, private readonly options: TaskJobsOptions = {}) {
     this.#root = resolve(root);
     this.#profiles = resolve(profiles);
+    this.maxConcurrency = options.maxConcurrency ?? 8;
+    if (!Number.isSafeInteger(this.maxConcurrency) || this.maxConcurrency < 1) throw new TaskApiError(500, 'Invalid task max concurrency');
+    validateTaskResources(options.defaultResources ?? {});
   }
 
-  /** 返回已验证任务 ID 对应的容器产物目录。 */
-  output(id: string): string {
-    return join(this.#root, id, 'workspace', 'output');
+  activeCount(): number { return this.#active.size; }
+
+  /** 返回已验证 ID 对应的产物目录。 */
+  output(id: string): string { return join(this.#root, id, 'workspace', 'output'); }
+
+  #protocolDir(id: string): string {
+    return this.options.brokerSocketDir && this.#usesBroker.has(id)
+      ? join(resolve(this.options.brokerSocketDir), id) : join(this.#root, id, 'control');
   }
 
-  /** 写入私有工作区并启动容器，每次提交分配新 ID。 */
-  async submit(input: TaskInput): Promise<TaskRecord> {
+  /** 任务覆盖与上游密钥只在当前调用内解析，不进入 state.json。 */
+  submit(input: TaskInput, files: StagedFile[] = []): Promise<TaskRecord> {
+    const pending = this.#submissions.then(() => this.#submit(input, files));
+    this.#submissions = pending.catch(() => { /* 单次提交失败不阻塞后续提交。 */ });
+    return pending;
+  }
+
+  async #submit(input: TaskInput, files: StagedFile[] = []): Promise<TaskRecord> {
+    if (this.#closed) throw new TaskApiError(503, 'Task controller is closed');
+    if (this.#active.size >= this.maxConcurrency) await this.#refreshActive();
+    if (this.#active.size >= this.maxConcurrency) throw new TaskApiError(429, 'Task concurrency limit reached');
     const profile = join(this.#profiles, input.profile);
-    const taskConfig = await loadTaskProfile(profile, input.prompt);
+    const loaded = await loadTaskProfile(profile, input.prompt, { modelPool: this.options.modelPool, model: input.model, overrides: input, defaultTimeoutMs: this.options.defaultResources?.timeoutMs });
+    if (loaded.usesBroker && this.options.enableBroker === false) throw new TaskApiError(500, 'Task model broker is disabled');
+    const image = loaded.image ?? this.docker.image;
+    const imageId = loaded.pauseOnLimit && image ? await this.docker.inspectImageId?.(image) : undefined;
     const id = randomUUID();
+    if (loaded.usesBroker) this.#usesBroker.add(id);
     const dir = join(this.#root, id);
     const workspace = join(dir, 'workspace');
     const config = join(dir, 'task.json');
-    await mkdir(this.#root, { recursive: true, mode: 0o700 });
-    await mkdir(dir, { mode: 0o700 });
-    await mkdir(workspace);
-    for (const [name, content] of Object.entries(input.files)) {
-      await writeFile(join(workspace, name), content, { flag: 'wx' });
-    }
-    await writeFile(config, JSON.stringify(taskConfig), { mode: 0o600, flag: 'wx' });
-    const record: TaskRecord = {
-      id, profile: input.profile, status: 'starting', created_at: new Date().toISOString(),
-    };
-    await this.#save(record);
+    const protocolDir = this.#protocolDir(id);
+    let persisted = false;
     try {
-      await this.docker.start({ id, workspace, profile, config });
-    } catch {
-      // Docker 可能已创建容器。由 inspect 确定状态，并在 daemon 恢复后继续查询。
-      return this.#observe(record, 'Docker did not start the task container');
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await mkdir(workspace);
+      await mkdir(join(dir, 'control'), { mode: 0o700 });
+      if (protocolDir !== join(dir, 'control')) await mkdir(protocolDir, { recursive: true, mode: 0o700 });
+      await this.#openBroker(id, loaded);
+      for (const [name, content] of Object.entries(input.files)) await writeFile(join(workspace, name), content, { flag: 'wx' });
+      for (const file of files) await rename(file.path, join(workspace, file.name));
+      await writeFile(config, JSON.stringify(loaded.taskConfig), { mode: 0o600, flag: 'wx' });
+      const record: TaskRecord = { id, profile: input.profile, status: 'starting', ...(loaded.pauseOnLimit ? { pause_on_limit: true } : {}), trace_level: loaded.traceLevel, trace_stream_tokens: loaded.traceStreamTokens, created_at: new Date().toISOString() };
+      await this.#save(record, false, { pauseOnLimit: loaded.pauseOnLimit, image, imageId, modelSource: loaded.modelSource, taskOptions: this.#taskOptions(loaded) });
+      persisted = true;
+      this.#active.add(id);
+      this.#launching.add(id);
+      this.#launchWait.set(id, new Promise(resolve => this.#launchFinished.set(id, resolve)));
+      this.#updateSweep();
+      const resources: TaskResourceLimits = { ...this.options.defaultResources };
+      const limits = loaded.resources;
+      if (limits?.memory !== undefined) resources.memory = limits.memory;
+      if (limits?.cpus !== undefined) resources.cpus = limits.cpus;
+      if (limits?.pids_limit !== undefined) resources.pidsLimit = limits.pids_limit;
+      if (limits?.timeout_ms !== undefined) resources.timeoutMs = limits.timeout_ms;
+      try {
+        await this.docker.start({ id, workspace, profile, config, protocolDir,
+          ...(loaded.usesBroker ? { modelSocket: '/run/diagent/protocol/model.sock' } : {}),
+          hostToolsEnabled: loaded.hostTools.length > 0, pauseOnLimit: loaded.pauseOnLimit,
+          traceLevel: loaded.traceLevel, traceStreamTokens: loaded.traceStreamTokens, image: imageId ?? loaded.image, networkEnabled: loaded.hasMcpServers, resources });
+      } catch (error) {
+        // 已开始的轮询先在启动保护下返回，随后由同一个锁接管失败回收。
+        await this.#busy.get(id);
+        // Docker 可能已经创建容器，daemon 恢复后继续查询，避免重复启动。
+        const pending = (error instanceof TaskApiError
+          ? this.#finish(record, undefined, { error: error.message })
+          : this.#observe(record, 'Docker did not start the task container')).finally(() => { if (this.#busy.get(id) === pending) this.#busy.delete(id); });
+        this.#busy.set(id, pending);
+        this.#endLaunch(id);
+        const result = await pending;
+        if (error instanceof TaskApiError) throw error;
+        return result;
+      }
+      const running = await this.#save({ ...record, status: 'running' });
+      this.#endLaunch(id);
+      return running;
+    } catch (error) {
+      this.#endLaunch(id);
+      if (!persisted) {
+        await this.#brokers.get(id)?.close();
+        this.#brokers.delete(id);
+        this.#usesBroker.delete(id);
+        await rm(dir, { recursive: true, force: true });
+        if (protocolDir !== join(dir, 'control')) await rm(protocolDir, { recursive: true, force: true });
+      }
+      throw error;
     }
-    return this.#save({ ...record, status: 'running' });
   }
 
-  /** 按任务 ID 查询状态。并行查询共享一次状态刷新与容器回收。 */
+  #taskOptions(loaded: LoadedTaskProfile): StoredJob['taskOptions'] {
+    const task = loaded.taskConfig.task;
+    return { ...(isObject(task.tool_selection) && Array.isArray(task.tool_selection.tool_ids) ? { tool_ids: task.tool_selection.tool_ids as string[] } : {}),
+      ...(typeof task.recursion_limit === 'number' ? { recursion_limit: task.recursion_limit } : {}),
+      ...(typeof task.max_tool_rounds === 'number' ? { max_tool_rounds: task.max_tool_rounds } : {}),
+      ...(loaded.resources?.timeout_ms === undefined ? {} : { timeout_ms: loaded.resources.timeout_ms }),
+      trace_level: loaded.traceLevel, trace_stream_tokens: loaded.traceStreamTokens };
+  }
+
+  async #openBroker(id: string, loaded: LoadedTaskProfile): Promise<void> {
+    if (!loaded.upstreamModel) return;
+    const ledger = loaded.hostTools.length ? await HostToolLedger.open(join(this.#root, id)) : undefined;
+    const broker = await (this.options.brokerFactory ?? openTaskBroker)({ socketPath: join(this.#protocolDir(id), 'model.sock'), upstream: loaded.upstreamModel,
+      ...(ledger ? { hostToolHandler: (body: Record<string, unknown>, signal: AbortSignal) => ledger.call(body, signal, { taskId: id, policies: loaded.hostTools }) } : {}) });
+    this.#brokers.set(id, broker);
+    loaded.taskConfig.models.models[loaded.taskConfig.models.default_model].api_key = broker.localGrant;
+  }
+
+  /** 与提交共用槽位锁，与刷新和取消共用任务锁；凭据只在当前调用内解析。 */
+  resume(id: string, input: TaskResumeInput): Promise<TaskRecord> {
+    const pending = this.#submissions.then(async () => {
+      if (this.#closed) throw new TaskApiError(503, 'Task controller is closed');
+      await this.#refreshActive();
+      if (this.#active.size >= this.maxConcurrency) throw new TaskApiError(429, 'Task concurrency limit reached');
+      const previous = this.#busy.get(id);
+      const resuming = (async () => {
+        await previous?.catch(() => undefined); // 状态读取失败后仍重新核对磁盘上的暂停状态。
+        return this.#resume(id, input);
+      })().finally(() => { if (this.#busy.get(id) === resuming) this.#busy.delete(id); });
+      this.#busy.set(id, resuming);
+      return resuming;
+    });
+    this.#submissions = pending.catch(() => { /* 单次恢复失败不阻塞其他提交。 */ });
+    return pending;
+  }
+
+  async #resume(id: string, input: TaskResumeInput): Promise<TaskRecord> {
+    const dir = join(this.#root, id);
+    let stored: StoredJob;
+    try { stored = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')); }
+    catch (error) { if (isMissingPath(error)) throw new TaskApiError(404, 'Task not found'); throw error; }
+    const checkpoint = stored.record.checkpoint_ref;
+    if (stored.record.status !== 'paused' || stored.pauseOnLimit !== true || typeof checkpoint !== 'string' || !checkpointPattern.test(checkpoint)) {
+      throw new TaskApiError(409, 'Task is not paused with a resumable checkpoint');
+    }
+    if (stored.cleanupPending) await this.#cleanup(stored.record);
+    if ((JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')) as StoredJob).cleanupPending) throw new TaskApiError(503, 'Task container cleanup is pending');
+    const original: unknown = JSON.parse(await readFile(join(dir, 'task.json'), 'utf8'));
+    if (!isObject(original) || !isObject(original.task) || typeof original.task.task !== 'string') throw new TaskApiError(500, 'Invalid stored task configuration');
+    if (input.model === undefined && stored.modelSource?.kind === 'override') throw new TaskApiError(400, 'Resuming a task with a request-scoped model override requires a fresh model grant');
+    if (!stored.modelSource) throw new TaskApiError(409, 'Task has no resumable model source');
+    const profile = join(this.#profiles, stored.record.profile);
+    const loaded = await loadTaskProfile(profile, original.task.task, { modelPool: this.options.modelPool, model: input.model,
+      resumeModel: stored.modelSource.kind === 'override' ? undefined : stored.modelSource,
+      overrides: { ...stored.taskOptions, ...input, pause_on_limit: true }, defaultTimeoutMs: this.options.defaultResources?.timeoutMs });
+    if (this.options.enableBroker === false) throw new TaskApiError(500, 'Task model broker is disabled');
+    const image = loaded.image ?? this.docker.image;
+    if (image !== stored.image) throw new TaskApiError(409, 'Task image changed since checkpoint was created');
+    if (stored.imageId) {
+      let current: string | undefined;
+      try { current = image ? await this.docker.inspectImageId?.(image) : undefined; } catch { /* 无法验证镜像时拒绝恢复。 */ }
+      if (current !== stored.imageId) throw new TaskApiError(409, 'Task image changed since checkpoint was created');
+    }
+    if (stored.usesBroker) this.#usesBroker.add(id);
+    const protocolDir = this.#protocolDir(id);
+    let saved = false;
+    const record: TaskRecord = { ...stored.record, status: 'starting' };
+    for (const key of ['finished_at', 'exit_code', 'error_code', 'error', 'summary'] as const) delete record[key];
+    try {
+      await this.#openBroker(id, loaded);
+      const temp = join(dir, randomUUID() + '.tmp');
+      try {
+        await writeFile(temp, JSON.stringify(loaded.taskConfig), { mode: 0o600, flag: 'wx' });
+        await rename(temp, join(dir, 'task.json'));
+      } finally { await rm(temp, { force: true }); }
+      // 旧终态不能被启动失败或新段的轮询重新采纳；检查点目录保持原位。
+      await rm(join(protocolDir, 'result.json'), { force: true });
+      await rm(join(protocolDir, 'events.ndjson'), { force: true });
+      await rm(join(protocolDir, 'trace.ndjson'), { force: true });
+      await this.#save(record, false, { priorUsage: stored.record.usage, modelSource: loaded.modelSource, taskOptions: this.#taskOptions(loaded) });
+      saved = true;
+      this.#active.add(id);
+      this.#launching.add(id);
+      this.#launchWait.set(id, new Promise(resolve => this.#launchFinished.set(id, resolve)));
+      this.#updateSweep();
+      const limits = loaded.resources;
+      const resources = { ...this.options.defaultResources, ...(limits?.memory === undefined ? {} : { memory: limits.memory }),
+        ...(limits?.cpus === undefined ? {} : { cpus: limits.cpus }), ...(limits?.pids_limit === undefined ? {} : { pidsLimit: limits.pids_limit }),
+        ...(limits?.timeout_ms === undefined ? {} : { timeoutMs: limits.timeout_ms }) };
+      try {
+        await this.docker.start({ id, workspace: join(dir, 'workspace'), profile, config: join(dir, 'task.json'), protocolDir,
+          image: stored.imageId ?? image, modelSocket: '/run/diagent/protocol/model.sock', pauseOnLimit: true, resumeSession: checkpoint,
+          hostToolsEnabled: loaded.hostTools.length > 0, traceLevel: loaded.traceLevel, traceStreamTokens: loaded.traceStreamTokens,
+          networkEnabled: loaded.hasMcpServers, resources });
+      } catch (error) {
+        if (error instanceof TaskApiError) { await this.#finish(record, undefined, { error: error.message }); throw error; }
+        return await this.#observe(record, 'Docker did not start the task container');
+      }
+      return await this.#save({ ...record, status: 'running' });
+    } catch (error) {
+      if (!saved) { await this.#brokers.get(id)?.close(); this.#brokers.delete(id); }
+      throw error;
+    } finally { this.#endLaunch(id); }
+  }
+
+  #endLaunch(id: string): void {
+    this.#launching.delete(id);
+    this.#launchFinished.get(id)?.();
+    this.#launchFinished.delete(id);
+    this.#launchWait.delete(id);
+  }
+
+  /** 取消等启动完成后排队；授权立即撤销，终态先落盘再尝试停止容器。 */
+  async cancel(id: string): Promise<TaskRecord> {
+    await this.#launchWait.get(id);
+    const previous = this.#busy.get(id);
+    const pending = (async () => {
+      await previous?.catch(() => undefined); // 前序查询失败不改变取消的独立语义。
+      let stored: StoredJob;
+      try { stored = JSON.parse(await readFile(join(this.#root, id, 'state.json'), 'utf8')); }
+      catch (error) { if (isMissingPath(error)) throw new TaskApiError(404, 'Task not found'); throw error; }
+      if (isTerminal(stored.record)) return stored.record;
+      if (stored.usesBroker) this.#usesBroker.add(id);
+      const broker = this.#brokers.get(id);
+      broker?.revoke();
+      const usage = broker ? addUsage(stored.priorUsage, broker.snapshotUsage()) : stored.record.usage;
+      await broker?.close();
+      this.#brokers.delete(id);
+      const record: TaskRecord = { ...stored.record, status: 'cancelled', finished_at: new Date().toISOString(),
+        error_code: 'cancelled', error: 'Task cancelled by caller', ...(usage ? { usage } : {}) };
+      this.#needsStop.add(id);
+      this.#active.add(id);
+      await this.#save(record, true);
+      this.#updateSweep();
+      await this.#cleanup(record);
+      return record;
+    })().finally(() => { if (this.#busy.get(id) === pending) this.#busy.delete(id); });
+    this.#busy.set(id, pending);
+    return pending;
+  }
+
+  /** 返回已存在任务的协议目录，兼容短 socket 根目录。 */
+  protocolDir(id: string): string { return this.#protocolDir(id); }
+
+  /** 并行查询共享一次状态刷新与容器回收。 */
   get(id: string): Promise<TaskRecord> {
     let pending = this.#busy.get(id);
     if (!pending) {
-      pending = this.#refresh(id).finally(() => this.#busy.delete(id));
+      pending = this.#refresh(id).finally(() => { if (this.#busy.get(id) === pending) this.#busy.delete(id); });
       this.#busy.set(id, pending);
     }
     return pending;
@@ -82,12 +329,13 @@ export class TaskJobs {
 
   async #refresh(id: string): Promise<TaskRecord> {
     let stored: StoredJob;
-    try {
-      stored = JSON.parse(await readFile(join(this.#root, id, 'state.json'), 'utf8'));
-    } catch (error) {
+    try { stored = JSON.parse(await readFile(join(this.#root, id, 'state.json'), 'utf8')); } catch (error) {
       if (isMissingPath(error)) throw new TaskApiError(404, 'Task not found');
       throw error;
     }
+    if (stored.usesBroker) this.#usesBroker.add(id);
+    if (stored.stopPending) this.#needsStop.add(id);
+    if (this.#launching.has(id)) return stored.record;
     if (!isTerminal(stored.record)) return this.#observe(stored.record, 'Task container is missing', true);
     if (stored.cleanupPending) await this.#cleanup(stored.record);
     return stored.record;
@@ -95,47 +343,161 @@ export class TaskJobs {
 
   async #observe(record: TaskRecord, missingMessage: string, requireDocker = false): Promise<TaskRecord> {
     let state: ContainerState | undefined;
-    try {
-      state = await this.docker.inspect(record.id);
-    } catch {
+    try { state = await this.docker.inspect(record.id); } catch {
       if (!requireDocker) return record;
       throw new TaskApiError(503, 'Docker state is temporarily unavailable');
     }
     if (!state || ['exited', 'dead', 'created'].includes(state.status)) {
-      const exitCode = state?.status === 'created' ? undefined : state?.exitCode;
-      const error = !state ? missingMessage : state.status === 'created' ? 'Docker did not start the task container' : undefined;
-      const result: TaskRecord = {
-        ...record,
-        status: state?.status === 'exited' && exitCode === 0 ? 'completed' : 'failed',
-        finished_at: new Date().toISOString(),
-        ...(exitCode === undefined ? {} : { exit_code: exitCode }),
-        ...(error ? { error } : {}),
-      };
-      await this.#save(result, !!state);
-      if (state) await this.#cleanup(result);
-      return result;
+      return this.#finish(record, state, !state ? { error: missingMessage }
+        : state.status === 'created' ? { error: 'Docker did not start the task container' } : {});
     }
-    if (record.status === 'starting') {
-      return this.#save({ ...record, status: 'running' });
+    if (this.#usesBroker.has(record.id) && !this.#brokers.has(record.id)) {
+      return this.#finish(record, state, { error_code: 'control_plane_restarted', error: 'Control plane restarted while task broker was active' });
     }
-    return record;
+    this.#active.add(record.id);
+    this.#updateSweep();
+    return record.status === 'starting' ? this.#save({ ...record, status: 'running' }) : record;
+  }
+
+  async #result(id: string): Promise<Record<string, unknown>> {
+    try {
+      const file = join(this.#protocolDir(id), 'result.json');
+      const info = await lstat(file);
+      if (!info.isFile() || info.nlink !== 1 || info.size > 1024 * 1024) return { status: 'failed', error_code: 'invalid_task_result' };
+      const result: unknown = JSON.parse(await readFile(file, 'utf8'));
+      return isObject(result) ? result : { status: 'failed', error_code: 'invalid_task_result' };
+    } catch (error) {
+      if (isMissingPath(error)) return {};
+      if (error instanceof SyntaxError) return { status: 'failed', error_code: 'invalid_task_result' };
+      throw error;
+    }
+  }
+
+  async #finish(record: TaskRecord, state: ContainerState | undefined, failure: Partial<TaskRecord>): Promise<TaskRecord> {
+    const result = await this.#result(record.id);
+    const exitCode = state?.status === 'created' ? undefined : state?.exitCode;
+    const succeeded = !failure.error && exitCode === 0;
+    const status = succeeded && result.status === 'paused' ? 'paused'
+      : succeeded && result.status !== 'failed' ? 'completed' : 'failed';
+    const fields: Partial<TaskRecord> = {};
+    if (Number.isSafeInteger(result.steps) && (result.steps as number) >= 0) fields.steps = result.steps as number;
+    for (const key of ['summary', 'error_code', 'error', 'checkpoint_ref'] as const) {
+      if (typeof result[key] === 'string') fields[key] = result[key].slice(0, key === 'summary' ? 4096 : 1024);
+    }
+    if (isObject(result.usage)) {
+      const u = result.usage;
+      if (['model_requests', 'prompt_tokens', 'completion_tokens', 'total_tokens']
+          .every(key => Number.isSafeInteger(u[key]) && (u[key] as number) >= 0)) {
+        fields.usage = { model_requests: u.model_requests as number, prompt_tokens: u.prompt_tokens as number,
+          completion_tokens: u.completion_tokens as number, total_tokens: u.total_tokens as number };
+      }
+    }
+    const broker = this.#brokers.get(record.id);
+    if (broker) {
+      broker.revoke();
+      fields.usage = broker.snapshotUsage();
+      await broker.close();
+      this.#brokers.delete(record.id);
+    }
+    const stored: StoredJob = JSON.parse(await readFile(join(this.#root, record.id, 'state.json'), 'utf8'));
+    fields.usage = addUsage(stored.priorUsage, fields.usage);
+    const final: TaskRecord = { ...record, ...fields, status, finished_at: new Date().toISOString(),
+      ...(exitCode === undefined ? {} : { exit_code: exitCode }), ...failure };
+    // 占槽依据宿主确认的容器状态，不信任 result.json 自报的错误码。
+    if (failure.error_code === 'control_plane_restarted' && state) this.#needsStop.add(record.id);
+    await this.#save(final, !!state);
+    if (this.#needsStop.has(record.id)) this.#active.add(record.id);
+    else this.#active.delete(record.id);
+    this.#updateSweep();
+    if (state) await this.#cleanup(final);
+    return final;
   }
 
   async #cleanup(record: TaskRecord): Promise<void> {
+    const orphan = this.#needsStop.has(record.id);
+    if (orphan) {
+      this.#active.add(record.id);
+      this.#updateSweep();
+    }
     try {
+      if (orphan && this.docker.stop) {
+        await this.docker.stop(record.id, 5);
+        this.#needsStop.delete(record.id);
+        this.#active.delete(record.id);
+        this.#updateSweep();
+        await this.#save(record, true);
+      }
       await this.docker.remove(record.id);
     } catch {
-      // 已完成的记录和产物始终可读。下次轮询再清理已退出的容器。
+      // 持久化 cleanupPending，在下一次查询或启动对账时重试。
       return;
+    }
+    if (orphan) {
+      this.#needsStop.delete(record.id);
+      this.#active.delete(record.id);
+      this.#updateSweep();
     }
     await this.#save(record);
   }
 
-  async #save(record: TaskRecord, cleanupPending = false): Promise<TaskRecord> {
+  async #save(record: TaskRecord, cleanupPending = false, metadata: Partial<StoredJob> = {}): Promise<TaskRecord> {
     const dir = join(this.#root, record.id);
+    let stored: Partial<StoredJob> = {};
+    try { stored = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')); }
+    catch (error) { if (!isMissingPath(error)) throw error; }
     const temp = join(dir, randomUUID() + '.tmp');
-    await writeFile(temp, JSON.stringify({ record, cleanupPending }), { mode: 0o600, flag: 'wx' });
+    await writeFile(temp, JSON.stringify({ ...stored, ...metadata, record, cleanupPending, stopPending: this.#needsStop.has(record.id), usesBroker: this.#usesBroker.has(record.id) }), { mode: 0o600, flag: 'wx' });
     await rename(temp, join(dir, 'state.json'));
     return record;
+  }
+
+  async #refreshActive(): Promise<void> {
+    await Promise.all([...this.#active].map(async id => {
+      try { await this.get(id); } catch (error) {
+        if (!(error instanceof TaskApiError) || error.status !== 503) throw error;
+        // Docker 暂时不可用时保留槽位，不能超额启动。
+      }
+    }));
+  }
+
+  #updateSweep(): void {
+    if (this.#closed || this.#active.size === 0) {
+      clearInterval(this.#sweep);
+      this.#sweep = undefined;
+    } else if (!this.#sweep) {
+      this.#sweep = setInterval(() => {
+        if (this.#sweeping) return;
+        this.#sweeping = true;
+        void this.#refreshActive().catch(() => process.emitWarning('Task state sweep failed'))
+          .finally(() => { this.#sweeping = false; });
+      }, 2000);
+      this.#sweep.unref();
+    }
+  }
+
+  /** 监听 HTTP 前恢复未结束任务，并重试持久化的容器清理。 */
+  async reconcile(): Promise<void> {
+    let entries;
+    try { entries = await readdir(this.#root, { withFileTypes: true }); } catch (error) {
+      if (isMissingPath(error)) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(entry.name)) continue;
+      try { await this.get(entry.name); } catch (error) {
+        if (error instanceof TaskApiError && error.status === 404) continue;
+        throw error;
+      }
+    }
+  }
+
+  /** 停止扫描并撤销模型授权；容器由下次启动对账处理。 */
+  async close(): Promise<void> {
+    this.#closed = true;
+    this.#updateSweep();
+    await this.#submissions;
+    await Promise.all([...this.#busy.values()].map(pending => pending.catch(() => undefined)));
+    await Promise.all([...this.#brokers.values()].map(broker => broker.close()));
+    this.#brokers.clear();
   }
 }
