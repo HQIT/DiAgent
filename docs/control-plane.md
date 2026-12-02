@@ -8,6 +8,7 @@
 调度器 ──Bearer HTTP──> 控制平面 ──HTTPS + 上游密钥──> 模型服务
                           │
                           ├─ 每任务 model.sock + 随机 localGrant
+                          ├─ 私有 host-tool-ledger.json ──HTTP(S)──> 业务 Webhook
                           └─ Docker 容器（默认 network=none）
                                /workspace               可写输入与产物
                                /profile                 只读公共资产
@@ -21,6 +22,7 @@
 - 任务默认 `--network none`，并固定 `--security-opt no-new-privileges`。仅当父或子 Agent 的 MCP 配置实际含非空服务对象时启用部署网络；空 `{}` 不需要网络。有 MCP 服务但未设置 `DIAGENT_TASK_DOCKER_NETWORK` 时提交返回 `500`。
 - `<profiles>/<name>/` 的所有文件都允许容器读取。私有策略放在其同级 `<profiles>/<name>.control.json`，不挂载进容器。如果公共目录内出现名为 `control.json` 的文件，提交会以 `500` 拒绝。公共模型配置拒绝 `api_key`，MCP 拒绝请求头、URL 凭据、查询参数和旧传输类型。
 - API 服务面向同一部署信任域的调度器；跨主机使用 TLS 反向代理。API token 不提供租户级隔离或按调用者授权。
+- Webhook 地址、鉴权变量名/请求头、超时、调用配额和副作用类型仅由同级私有策略提供，不写入执行配置或任务状态。账本固定在 `<jobDir>/host-tool-ledger.json`，不在可写挂载的协议目录内；账本和上游凭据均不挂载进容器。
 
 ## HTTP 接口
 
@@ -32,6 +34,7 @@
 | `POST /v1/tasks` | 接受 UTF-8 JSON（最大 1 MiB）或流式 `multipart/form-data`（默认总上限 100 MiB）。返回 `202`、TaskRecord 和 `Location: /v1/tasks/{id}`。每次提交产生新任务，不做幂等去重。 |
 | `GET /v1/tasks/{id}` | 刷新容器状态并返回 TaskRecord；Docker 查询临时失败返回 `503`，保留任务和并发槽位。 |
 | `DELETE /v1/tasks/{id}` | 幂等取消，返回 `200` 和 TaskRecord；所有终态原样返回。 |
+| `POST /v1/tasks/{id}/resume` | 恢复获准暂停且有有效检查点的任务；空体或 JSON（最大 1 MiB）均可，返回 `202`、更新的 TaskRecord 和原任务的 `Location`。 |
 | `GET /v1/tasks/{id}/events?view=progress` | 实时 SSE 进度，支持游标重放与保活。`view=trace` 选择全树执行轨迹。 |
 | `GET /v1/tasks/{id}/trace` | 当前已落盘轨迹的 NDJSON 快照，可过滤和下载。 |
 | `GET /v1/tasks/{id}/artifacts` | 当前容器段结束后返回 `{"artifacts":[{"path":"run-task/result.txt","size":123}]}`；运行中返回 `409`。 |
@@ -84,7 +87,7 @@ TaskRecord 示例：
 }
 ```
 
-`status` 可取 `starting`、`running`、`paused`、`completed`、`failed`、`cancelled`。后四项为当前容器段终态，均可列出及下载已生成的部分产物。当前 API 不提供恢复端点。`trace_level`、`trace_stream_tokens` 返回生效的轨迹设置；升级前已有记录省略时视为关闭。`finished_at`、`exit_code`、`steps`、`summary`、`error_code`、`error`、`checkpoint_ref` 和 `usage` 按实际可用信息返回。`error_code` 是执行器或控制平面的稳定失败标识，`error` 是可读说明。`summary` 最多 4096 字符。检查点引用仅保存，不在此入口自动续跑。
+`status` 可取 `starting`、`running`、`paused`、`completed`、`failed`、`cancelled`。后四项为当前容器段终态，均可列出及下载已生成的部分产物。获准暂停的任务可通过恢复端点继续执行。`trace_level`、`trace_stream_tokens` 返回生效的轨迹设置；升级前已有记录省略时视为关闭。`finished_at`、`exit_code`、`steps`、`summary`、`error_code`、`error`、`checkpoint_ref` 和 `usage` 按实际可用信息返回。`error_code` 是执行器或控制平面的稳定失败标识，`error` 是可读说明。`summary` 最多 4096 字符。检查点仅在调用者显式请求恢复时使用。
 
 | HTTP 状态 | 含义 |
 | --- | --- |
@@ -122,8 +125,9 @@ curl -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
 | `timeout_ms` | 安全整数 1000–2147483647；上限依次取 `control.resources.timeout_ms`、部署默认超时、1800000。 |
 | `trace_level` | `off` / `standard` / `full`；生效值依次取请求、`default_trace_level`、`standard`，不得超过 `max_trace_level`。 |
 | `trace_stream_tokens` | boolean；生效值依次取请求、`default_trace_stream_tokens`、`false`，开启要求 `allow_trace_stream_tokens !== false`。 |
+| `pause_on_limit` | boolean，默认 `false`。开启须有私有策略 `allow_pause_on_limit: true`、受管模型 broker 和显式本地工具名单；预算耗尽后结束当前段并保存检查点。 |
 
-profile 配置了 `task.tool_selection.tool_ids` 时，请求名单必须是其子集。省略工具选择的开放模板，只能由请求选择 `shell`、`read`、`read_image`、`glob`、`grep`、`write`、`edit`、`skill`、`mcp`；选择 `skill` 须有非空 `skill_names`，选择 `mcp` 须有 `mcp_config_path`。请求收窄掉根 Agent 的 MCP 时不装配根 MCP；只有实际获准使用 MCP 的父/子角色含非空服务器配置才开启容器网络。请求不会扩大子 Agent 的工具授权。
+profile 配置了 `task.tool_selection.tool_ids` 时，最大工具集为该名单与私有 `host_tools` 名称的并集；省略请求名单时全部启用，请求只能选择其子集。省略工具选择的开放模板，可选择 `shell`、`read`、`read_image`、`glob`、`grep`、`write`、`edit`、`skill`、`mcp` 和私有宿主工具；选择 `skill` 须有非空 `skill_names`，选择 `mcp` 须有 `mcp_config_path`。开放模板有宿主工具时，默认显式启用全部本地工作区工具、已配置的 skill/MCP 及全部宿主工具。只把选中的宿主工具 schema 写入执行配置并交给 broker。请求收窄掉根 Agent 的 MCP 时不装配根 MCP；只有实际获准使用 MCP 的父/子角色含非空服务器配置才开启容器网络。请求不会扩大子 Agent 的工具授权。
 
 私有策略的 `max_trace_level` 默认 `full`，`default_trace_level` 默认 `standard`，`allow_trace_stream_tokens` 默认 `true`，`default_trace_stream_tokens` 默认 `false`；`max_recursion_limit`、`max_tool_rounds` 可省略，提供时必须为正安全整数。默认 trace 等级高于最大等级、非法字段或类型均返回 `500`。默认开启 Token 仍受请求生效值与 allow 策略约束：禁止开启时返回 `403`，请求显式关闭可通过；生效等级为 off 时自动关闭继承的 Token 流。私有预算上限也约束未提供覆盖的执行配置。
 
@@ -186,6 +190,119 @@ X-Accel-Buffering: no
 
 所有终态（completed/failed/paused/cancelled）重复取消均返回原 TaskRecord，HTTP 200，不重复停止容器。取消不删除工作区；所有终态均可通过 artifacts 接口读取已生成的普通文件。模型 usage 仍优先使用 broker 统计。取消状态不会被容器随后写入的 result.json 覆盖。
 
+## 检查点暂停与恢复
+
+普通任务不会启用检查点。提交 `pause_on_limit: true` 时，profile 必须配置 `allow_pause_on_limit: true`，否则返回 `403`。开启后要求显式 `tool_selection.tool_ids`（公共模板或请求 `tool_ids`），只接受 `shell/read/read_image/glob/grep/write/edit`、`skill` 及选中的宿主工具，不允许 MCP、`publish_event` 或具名子 Agent，且必须使用模型 broker。不兼容组合返回 `400`；broker 被部署选项禁用时返回 `500`。
+
+```json
+{"profile":"reviewer","prompt":"查询并评阅资料","tool_ids":["read","lookup"],"recursion_limit":2,"pause_on_limit":true}
+```
+
+执行器触及步骤上限时生成 `status: paused` 和 UUID `checkpoint_ref`，当前容器回收、槽位释放，工作区及协议目录内 `dsh-home` 保留。TaskRecord 在启用时带 `pause_on_limit: true`。只有控制器登记为允许暂停且有有效检查点的任务可恢复。
+
+恢复请求只允许 `recursion_limit`、`timeout_ms`、`model`；类型和范围与提交一致，未知字段返回 `400`。空体或 `{}` 沿用已保存的非机密选项，也重新受当前 profile 上限约束。步骤上限是同一会话的累计上限，需要继续执行时应增大到已消耗步骤之上。
+
+```http
+POST /v1/tasks/550e8400-e29b-41d4-a716-446655440000/resume
+Authorization: Bearer <DIAGENT_TASK_API_TOKEN>
+Content-Type: application/json
+
+{"recursion_limit":6,"timeout_ms":120000,"model":"review-model"}
+```
+
+```http
+HTTP/1.1 202 Accepted
+Location: /v1/tasks/550e8400-e29b-41d4-a716-446655440000
+Content-Type: application/json; charset=utf-8
+
+{"id":"550e8400-e29b-41d4-a716-446655440000","profile":"reviewer","status":"running","pause_on_limit":true,"created_at":"2026-12-02T00:00:00.000Z","trace_level":"standard","trace_stream_tokens":false,"steps":2,"checkpoint_ref":"783e8400-e29b-41d4-a716-446655440000","usage":{"model_requests":2,"prompt_tokens":30,"completion_tokens":20,"total_tokens":50}}
+```
+
+恢复重新读取公共模板和私有策略，检查暂停权限、工具范围、预算及模型授权。原 prompt、工具收窄、轨迹选项和既有预算被保留。模型池或公共内联模型按原来源和别名重新解析；请求可按当前 `allowed_models` 或 `allow_model_override` 选择新模型。上一段使用请求覆盖对象时，调用者必须重新提供新 `model` 对象或允许的模型池别名，省略返回 `400`；控制器不会从磁盘恢复请求密钥。
+
+开启暂停时记录有效镜像名及 Docker 解析的原始 `sha256` 镜像 ID。恢复时镜像名必须相同；已记录 ID 时，当前 ID 不同、无法解析或 inspector 不可用均返回 `409`。实际启动使用已验证 ID，避免可变标签在验证后漂移。生产 `createTaskDocker` 支持 ID 检查；嵌入式 `TaskDocker` 的可选 inspector 缺失时无法提供 ID 校验，嵌入方须保持镜像不可变。
+
+每次恢复生成全新 broker 与 localGrant，原授权保持撤销。宿主工具账本沿用原私有文件，调用配额跨段累计；已完成调用重放原响应，结果未知的变更调用仍拒绝。broker 关闭会等待所有 handler 收尾，保证新段开启前旧账本已停止写入。`usage` 是所有执行段 broker 统计的累加值，恢复时保存上一段累计值，新段完成或取消时只加一次本段统计。
+
+`events.ndjson` 与 `trace.ndjson` 每段重置，`seq` 从 1 开始。恢复准备时清理旧结果和流文件，随后执行器创建新段；启动窗口的 trace 快照可为空。需要保留历史的调用者应在恢复前下载快照；恢复后以 `after_seq=0` 建立新 SSE，不沿用上一段游标。检查点目录和宿主私有账本不重置。
+
+| 恢复响应码 | 条件 |
+| --- | --- |
+| `400` | 非法 JSON、未知字段、类型错误、缺少覆盖模型的新授权或检查点不兼容工具组合 |
+| `401` | API Bearer 鉴权失败 |
+| `403` | 当前 profile 不再允许暂停、模型选择或原有预算/工具超出当前策略 |
+| `404` | 非法任务 UUID 或任务不存在 |
+| `409` | 非暂停状态、无有效检查点、未允许暂停的旧任务、镜像名/ID 改变或无法验证原 ID |
+| `413` | 请求体超过 1 MiB |
+| `429` | 并发槽位已满 |
+| `500` / `503` | 部署策略无效、账本损坏、broker 被禁用，或控制器/Docker/旧容器清理暂不可用 |
+
+## 私有宿主工具与 Webhook 协议
+
+业务工具只允许在 `<profiles>/<name>.control.json` 的 `host_tools` 数组中定义，最多 32 项。公共 `agent-task.json` 出现 `task.host_tools` 即返回 `500`，避免将私有策略混入可挂载目录。私有工具与非空 `subagents` 不可组合。启用工具须使用 broker；容器只收到纯 `{name,description,parameters}` schema、显式匹配的工具名单与 `DIAGENT_TASK_HOST_TOOL_BRIDGE=true`。
+
+```json
+{
+  "default_model":"review-model",
+  "allow_pause_on_limit":true,
+  "host_tools":[{
+    "name":"lookup",
+    "description":"查询业务记录",
+    "parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},
+    "webhook_url":"https://business.example/tools/lookup",
+    "auth_header_name":"Authorization",
+    "auth_header_env":"BUSINESS_TOOL_AUTH",
+    "timeout_ms":30000,
+    "max_calls":50,
+    "side_effect":"readonly"
+  }]
+}
+```
+
+| 工具字段 | 校验与默认值 |
+| --- | --- |
+| `name` | 唯一，匹配 `^[a-z][a-z0-9_]{0,63}$`，不能覆盖原生/保留工具 |
+| `description` | 非空字符串，最多 4096 字符 |
+| `parameters` | JSON 对象，`type: object`，序列化后最多 65536 字符 |
+| `webhook_url` | HTTP/HTTPS，无内嵌用户名/密码、query 或 hash |
+| `auth_header_name` | 可省略，默认 `Authorization`；1–64 字符合法 HTTP token，禁止 `host/content-length/content-type/connection/transfer-encoding/cookie`（忽略大小写） |
+| `auth_header_env` | 可省略，合法变量名 `[A-Za-z_][A-Za-z0-9_]*`。调用时解析，值必须非空单行 ASCII（允许水平制表符），禁止 CR/LF。不自动添加 Bearer 前缀，变量应保存完整 header 值 |
+| `timeout_ms` | 安全整数 1000–300000，默认 30000 |
+| `max_calls` | 每工具跨段的不同 call_id 上限，安全整数 1–1000，默认 50 |
+| `side_effect` | `readonly` / `mutating`，默认 `mutating` |
+
+未知工具字段、错误类型、显式 `null` 均是部署配置错误，返回 `500`。保留名称为 `skill,mcp,publish_event,office,shell,read,read_image,glob,grep,write,edit,office_convert,office_render,office_recalculate,run_code,wait_agent,send_message,list_agents,interrupt_agent,spawn_agent,fork_agent`。
+
+broker 在配置 handler 时接受同一任务 localGrant 鉴权的 `POST /tools/call`，请求最多 256 KiB；未启用则 `404`，无效授权或已撤销则 `401`。容器请求为 `{call_id,tool,arguments}`，call_id 匹配 `^[\w.:-]{1,128}$`，tool 必须已选中，arguments 必须为对象；坏 JSON/形状返回 `400 {error_code:"invalid_tool_call",message,retryable:false}`。这类调用不增加模型 usage。
+
+控制器向固定 Webhook 单次发送 POST，不跟随重定向，也不自动重试：
+
+```json
+{"task_id":"550e8400-e29b-41d4-a716-446655440000","call_id":"native:call-1","tool":"lookup","arguments":{"key":"record-1"}}
+```
+
+请求含 `Content-Type: application/json` 和可选鉴权头，信号受请求断开、broker 撤销和工具超时限制。HTTP 200 响应须为 JSON 对象且含字符串 `result`，UTF-8 原始结果不超过 64 KiB：
+
+```json
+{"result":"记录内容"}
+```
+
+Webhook 响应流总上限为 256 KiB（含 JSON 转义开销）；超过后取消读取，返回 `502 host_tool_response_too_large`。HTTP 200 的无效 payload 返回 `502 invalid_host_tool_response`。非 200 的 4xx/5xx 保留 HTTP 状态（包括 401/403），仅透传有界 `error_code`、单行 `message`（或 detail）、`hint`（或 recovery）、boolean `retryable`；其他 HTTP 状态映射为 502。非 JSON 错误只保留最多 320 字符单行文本，默认码 `host_tool_http_error`。容器宿主工具桥不会因这些 401/403 触发模型授权刷新。
+
+### 私有耐久幂等账本
+
+账本固定为 `<jobDir>/host-tool-ledger.json`，权限 `0600`，父任务目录 `0700`；使用短 socket 根目录时仍保留在 jobDir。文件结构为 `{version:1,entries:{"<call_id>":{call_id,tool,side_effect,status,started_at,finished_at?,http_status?,body?}}}`。拒绝损坏 JSON、非法记录、符号链接、硬链接及非普通文件。变更通过任务内队列写 `host-tool-ledger.<uuid>.tmp`（0600），先 `FileHandle.sync()`，关闭后 rename 原子替换；必须在 started 耐久落盘后才调用 Webhook。落盘失败即停止该实例后续转发。
+
+| 已存 call_id | 行为 |
+| --- | --- |
+| 不同 tool | `409 call_id_mismatch` |
+| `completed` | 原样返回已存 HTTP 状态及结果/错误，不调用 Webhook、不再消耗配额 |
+| 当前进程仍在执行 | `409 tool_call_in_progress`，不自动等待或重试 |
+| 中断后 `started` 且 mutating | `409 tool_outcome_unknown`，禁止重新执行；需由业务方核实远端结果 |
+| 中断后 `started` 且 readonly | 允许同 call_id 再次调用，不重复计入不同调用配额 |
+
+不同 call_id 先串行预留预算，再可并行访问 Webhook。超过配额返回 `429 host_tool_limit_exceeded`。缺失/非法凭据返回 `500 host_tool_misconfigured`，不登记 started。超时返回 `504 host_tool_timeout`，网络错误返回 `502 host_tool_unreachable`，仅 readonly 标记 retryable；客户端断开/任务取消返回 `499 host_tool_aborted` 或关闭连接。这些未知结果及响应超大均保留 started，变更操作不会在恢复后盲目重复执行。有效 200、无效 200 和有完整响应的非 200 均耐久记录 completed。
+
 ## 控制平面环境变量
 
 使用 Node.js 24.9 或更高版本，宿主须有 Docker CLI 和已构建的 Linux task 镜像。先执行 `npm run build`，再执行 `npm run task-api:dsh`。
@@ -224,8 +341,11 @@ DIAGENT_TASK_MODEL_SOCKET=/run/diagent/protocol/model.sock
 | --- | --- |
 | `DIAGENT_TASK_TRACE_LEVEL` | `off` / `standard` / `full`；控制平面默认 `standard`，独立直接运行容器未设置时为 `off` |
 | `DIAGENT_TASK_TRACE_STREAM_TOKENS` | `true` / `false`；默认 `false`，开启时要求 trace level 非 `off` |
+| `DIAGENT_TASK_HOST_TOOL_BRIDGE` | 选中宿主工具时设置 `true`，容器只通过本地受管代理调用工具 |
+| `DIAGENT_TASK_PAUSE_ON_LIMIT` | 仅获准暂停时设置 `true` |
+| `DIAGENT_TASK_RESUME_SESSION` | 恢复时设置检查点 UUID，新任务不设置 |
 
-这两个变量的非法值抛 `TaskConfigError`，任务失败码为 `invalid_config`。没有向容器注入宿主环境变量或上游 API key 的入口。
+两个轨迹变量的非法值抛 `TaskConfigError`，任务失败码为 `invalid_config`。没有向容器注入宿主环境变量或上游 API key 的入口。
 
 ## 部署模型池
 
@@ -280,6 +400,7 @@ profiles/
   "default_model": "review-model",
   "allowed_models": ["review-model", "local-model"],
   "allow_model_override": false,
+  "allow_pause_on_limit": false,
   "max_trace_level": "full",
   "default_trace_level": "standard",
   "allow_trace_stream_tokens": true,
@@ -309,7 +430,7 @@ MCP 配置是以服务器名为键的 JSON 对象，每项要求 Streamable HTTP
 
 任务默认在 `<root>/<id>/control/` 读写 `result.json` 和模型 socket。完成时读取 `steps`、`summary`、`error_code`、`error`、`checkpoint_ref`、`usage`。缺少结果文件时按容器退出码回收；非法 JSON、非普通单链接文件或超过 1 MiB 的结果标记 `invalid_task_result`。`exitCode === 0` 且结果为 `paused` 时返回暂停；退出成功且结果不是 `failed` 时完成，其余失败。`created` 或丢失容器均失败。
 
-broker 只接受经过本地授权的 `POST /v1/chat/completions`，其他路由 `404`，授权错误或撤销后 `401`。文本请求上限 16 MiB，图片模型为 32 MiB，超限 `413`。每个转发请求累计一次 `model_requests`；JSON 或 SSE 响应的 usage 累计 Token。SSE 立即透传且每个请求取最新累计 usage，避免重复计数。JSON 旁路解析最多保留 32 MiB，SSE 单行最多保留 1 MiB；超出时仍完整转发响应，但不能提取该 JSON 响应或 SSE 行的 usage。上游缺少可解析 usage 时 Token 保持零，因此统计不替代供应商账单；模型请求没有自动重试。broker 存在时，以其统计覆盖容器自报 usage。
+broker 接受经过本地授权的 `POST /v1/chat/completions`，以及配置宿主工具时的 `POST /tools/call`；其他路由 `404`，授权错误或撤销后 `401`。文本请求上限 16 MiB，图片模型为 32 MiB，超限 `413`。每个转发请求累计一次 `model_requests`；JSON 或 SSE 响应的 usage 累计 Token。SSE 立即透传且每个请求取最新累计 usage，避免重复计数。JSON 旁路解析最多保留 32 MiB，SSE 单行最多保留 1 MiB；超出时仍完整转发响应，但不能提取该 JSON 响应或 SSE 行的 usage。上游缺少可解析 usage 时 Token 保持零，因此统计不替代供应商账单；模型请求没有自动重试。broker 存在时，以其统计覆盖容器自报 usage。
 
 有活跃任务时控制器每 2 秒扫描一次，计时器不会阻止进程退出；为空或关闭时停止。HTTP 轮询和后台扫描合并同一任务的刷新。终态先原子落盘，再回收容器。普通已退出容器删除失败时保留待清理标记，后续轮询或启动对账重试。
 

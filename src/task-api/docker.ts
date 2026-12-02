@@ -11,6 +11,9 @@ export interface TaskResourceLimits {
 }
 
 export interface TaskLaunch {
+  hostToolsEnabled?: boolean;
+  pauseOnLimit?: boolean;
+  resumeSession?: string;
   traceLevel?: import('../task/trace.js').TraceLevel;
   traceStreamTokens?: boolean;
   id: string;
@@ -31,6 +34,8 @@ export interface ContainerState {
 
 /** 宿主机按任务 ID 操作容器。查询无法连接 Docker 时抛异常，容器不存在时返回 undefined。 */
 export interface TaskDocker {
+  readonly image?: string;
+  inspectImageId?(image: string): Promise<string>;
   start(task: TaskLaunch): Promise<void>;
   inspect(id: string): Promise<ContainerState | undefined>;
   remove(id: string): Promise<void>;
@@ -80,6 +85,7 @@ export function validateTaskResources(resources: TaskResourceLimits): void {
 
 /** 生成可独立验证的 Docker 参数；网络只按 MCP 配置显式开放。 */
 export function buildDockerRunArgs(image: string, network: string | undefined, defaults: TaskResourceLimits, task: TaskLaunch): string[] {
+  if (task.resumeSession !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(task.resumeSession)) throw new TaskApiError(500, 'Invalid task resume session');
   validateTaskImage(image);
   if (task.image !== undefined) validateTaskImage(task.image);
   validateTaskResources(defaults);
@@ -96,6 +102,9 @@ export function buildDockerRunArgs(image: string, network: string | undefined, d
     '--env', 'TRIGGER_MODE=once',
     '--env', 'DIAGENT_ENABLE_DIOS_EVENTS=false',
     '--env', 'DIAGENT_TASK_PROTOCOL_DIR=/run/diagent/protocol',
+    ...(task.hostToolsEnabled ? ['--env', 'DIAGENT_TASK_HOST_TOOL_BRIDGE=true'] : []),
+    ...(task.pauseOnLimit ? ['--env', 'DIAGENT_TASK_PAUSE_ON_LIMIT=true'] : []),
+    ...(task.resumeSession ? ['--env', 'DIAGENT_TASK_RESUME_SESSION=' + task.resumeSession] : []),
     ...(task.traceLevel === undefined ? [] : ['--env', 'DIAGENT_TASK_TRACE_LEVEL=' + task.traceLevel]),
     ...(task.traceStreamTokens === undefined ? [] : ['--env', 'DIAGENT_TASK_TRACE_STREAM_TOKENS=' + task.traceStreamTokens]),
     ...(task.modelSocket ? ['--env', 'DIAGENT_TASK_MODEL_SOCKET=' + task.modelSocket] : []),
@@ -111,6 +120,13 @@ export function createTaskDocker(image: string, network?: string, defaults: Task
   validateTaskImage(image);
   validateTaskResources(defaults);
   return {
+    image,
+    async inspectImageId(reference) {
+      validateTaskImage(reference);
+      const id = (await docker(['inspect', '--type', 'image', '--format', '{{.Id}}', reference])).trim();
+      if (!/^sha256:[a-f0-9]{64}$/.test(id)) throw new TaskApiError(500, 'Invalid Docker image ID');
+      return id;
+    },
     async start(task) {
       await docker(buildDockerRunArgs(image, network, defaults, task));
     },

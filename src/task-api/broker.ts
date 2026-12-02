@@ -36,6 +36,7 @@ export async function openTaskBroker(options: {
   socketPath: string;
   upstream: ResolvedUpstreamModel;
   fetchImpl?: typeof fetch;
+  hostToolHandler?: (reqBody: Record<string, unknown>, signal: AbortSignal) => Promise<{ status: number; body: Record<string, unknown> }>;
 }): Promise<TaskBroker> {
   const { socketPath, upstream, fetchImpl = fetch } = options;
   const namedPipe = process.platform === 'win32' && socketPath.startsWith('\\\\.\\pipe\\');
@@ -47,10 +48,12 @@ export async function openTaskBroker(options: {
   const expected = Buffer.from('Bearer ' + localGrant);
   const usage: TaskUsage = { model_requests: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
   const controllers = new Set<AbortController>();
+  const handlers = new Set<Promise<void>>();
   let revoked = false;
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
+    const hostCall = request.url === '/tools/call' && !!options.hostToolHandler;
+    if (request.method !== 'POST' || (!hostCall && request.url !== '/v1/chat/completions')) {
       response.writeHead(404).end();
       return;
     }
@@ -77,7 +80,7 @@ export async function openTaskBroker(options: {
       }
     };
     try {
-      const limit = (upstream.inputModalities?.includes('image') ? 32 : 16) * 1024 * 1024;
+      const limit = hostCall ? 256 * 1024 : (upstream.inputModalities?.includes('image') ? 32 : 16) * 1024 * 1024;
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const chunk of request.iterator({ destroyOnReturn: false })) {
@@ -95,7 +98,16 @@ export async function openTaskBroker(options: {
         if (!isObject(parsed)) throw new Error('Expected object');
         body = parsed;
       } catch {
-        response.writeHead(400).end();
+        if (hostCall) response.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+          error_code: 'invalid_tool_call', message: 'Expected a UTF-8 JSON tool call object', retryable: false,
+        }));
+        else response.writeHead(400).end();
+        return;
+      }
+      if (revoked) { response.writeHead(401).end(); return; }
+      if (hostCall) {
+        const result = await options.hostToolHandler!(body, controller.signal);
+        if (!response.destroyed) response.writeHead(result.status, { 'Content-Type': 'application/json' }).end(JSON.stringify(result.body));
         return;
       }
       // 容器只获准使用本任务选定的模型，不能借同一密钥切换上游模型。
@@ -158,10 +170,11 @@ export async function openTaskBroker(options: {
   }
 
   const server = createServer((request, response) => {
-    void handle(request, response).catch(() => {
+    const pending = handle(request, response).catch(() => {
       if (response.headersSent) response.destroy();
       else response.writeHead(502).end();
-    });
+    }).finally(() => handlers.delete(pending));
+    handlers.add(pending);
   });
   try {
     server.listen(socketPath);
@@ -188,6 +201,8 @@ export async function openTaskBroker(options: {
           server.close(error => error ? reject(error) : resolve());
           server.closeAllConnections();
         });
+        // 新容器段只能在旧 handler 的账本 fsync/rename 全部结束后启动。
+        await Promise.allSettled([...handlers]);
         if (!namedPipe) await rm(socketPath, { force: true });
       })();
       return closing;

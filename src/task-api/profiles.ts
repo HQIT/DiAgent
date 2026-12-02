@@ -1,13 +1,14 @@
 /** 从部署目录装配独立任务使用的模型网关、MCP 和 Skills。 */
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isStreamableHttpTransport } from '../task/config.js';
+import { isStreamableHttpTransport, taskWorkspaceTools } from '../task/config.js';
 import type { TraceLevel } from '../task/trace.js';
 import type { TaskOverrides } from './inputs.js';
 import { isMissingPath, isObject, isPathSegment, TaskApiError } from './inputs.js';
 import { randomUUID } from 'node:crypto';
 import { validateTaskImage, validateTaskResources } from './docker.js';
 import { isGatewayUrl, modelAliasPattern, parseModelOverride, type ModelPool, type ResolvedUpstreamModel } from './models.js';
+import { parseHostToolPolicies, type HostToolPolicy } from './host-tools.js';
 
 export interface ProfileResources {
   memory?: string;
@@ -17,6 +18,8 @@ export interface ProfileResources {
 }
 
 interface ProfileControl {
+  allow_pause_on_limit?: boolean;
+  host_tools?: HostToolPolicy[];
   max_trace_level?: TraceLevel;
   default_trace_level?: TraceLevel;
   allow_trace_stream_tokens?: boolean;
@@ -31,6 +34,9 @@ interface ProfileControl {
 }
 
 export interface LoadedTaskProfile {
+  modelSource: { kind: 'pool' | 'inline'; alias: string } | { kind: 'override' };
+  pauseOnLimit: boolean;
+  hostTools: HostToolPolicy[];
   taskConfig: { task: Record<string, unknown>; models: { default_model: string; models: Record<string, Record<string, unknown>> } };
   upstreamModel?: ResolvedUpstreamModel;
   image?: string;
@@ -58,7 +64,9 @@ async function readControl(profile: string): Promise<ProfileControl> {
     throw new TaskApiError(500, 'Cannot read private profile policy');
   }
   const fail = () => { throw new TaskApiError(500, 'Invalid private profile policy'); };
-  if (!isObject(raw) || Object.keys(raw).some(key => !['image', 'default_model', 'allowed_models', 'allow_model_override', 'resources', 'max_trace_level', 'default_trace_level', 'allow_trace_stream_tokens', 'default_trace_stream_tokens', 'max_recursion_limit', 'max_tool_rounds'].includes(key))) return fail();
+  if (!isObject(raw) || Object.keys(raw).some(key => !['allow_pause_on_limit', 'host_tools', 'image', 'default_model', 'allowed_models', 'allow_model_override', 'resources', 'max_trace_level', 'default_trace_level', 'allow_trace_stream_tokens', 'default_trace_stream_tokens', 'max_recursion_limit', 'max_tool_rounds'].includes(key))) return fail();
+  if (raw.allow_pause_on_limit !== undefined && typeof raw.allow_pause_on_limit !== 'boolean') return fail();
+  raw.host_tools = parseHostToolPolicies(raw.host_tools);
   if (raw.image !== undefined) validateTaskImage(raw.image);
   if (raw.default_model !== undefined && (typeof raw.default_model !== 'string' || !modelAliasPattern.test(raw.default_model))) return fail();
   if (raw.allowed_models !== undefined && (!Array.isArray(raw.allowed_models)
@@ -142,6 +150,7 @@ async function subagentAssets(profile: string, subagents: unknown, network: { en
 export async function loadTaskProfile(profile: string, prompt: string, options: {
   modelPool?: ModelPool; model?: string | Record<string, unknown>; localGrant?: string;
   overrides?: TaskOverrides; defaultTimeoutMs?: number;
+  resumeModel?: { kind: 'pool' | 'inline'; alias: string };
 } = {}): Promise<LoadedTaskProfile> {
   const path = join(profile, 'agent-task.json');
   let template: unknown;
@@ -171,29 +180,57 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
   }
 
   const task = { ...template.task };
+  const explicitTools = isObject(task.tool_selection) && Array.isArray(task.tool_selection.tool_ids) || options.overrides?.tool_ids !== undefined;
+  if (Object.hasOwn(task, 'host_tools')) throw new TaskApiError(500, 'Configure host_tools in the private profile policy, not agent-task.json');
+  const policies = control.host_tools ?? [];
+  if (policies.length && Array.isArray(task.subagents) && task.subagents.length) throw new TaskApiError(500, 'Host tools cannot be enabled with named subagents');
+  if (policies.length) {
+    const selected = isObject(task.tool_selection) ? task.tool_selection.tool_ids : undefined;
+    if (selected !== undefined && (!Array.isArray(selected) || selected.some(id => typeof id !== 'string'))) throw new TaskApiError(500, 'Invalid deployed tool selection');
+    task.tool_selection = { tool_ids: [...new Set([...(Array.isArray(selected) ? selected : ['shell', 'read', 'read_image', 'glob', 'grep', 'write', 'edit',
+      ...(Array.isArray(task.skill_names) && task.skill_names.length ? ['skill'] : []), ...(task.mcp_config_path ? ['mcp'] : [])]), ...policies.map(tool => tool.name)])] };
+  }
   const trace = applyOverrides(task, control, options.overrides ?? {}, options.defaultTimeoutMs);
+  const effectiveIds = isObject(task.tool_selection) && Array.isArray(task.tool_selection.tool_ids) ? task.tool_selection.tool_ids : [];
+  const hostTools = policies.filter(tool => effectiveIds.includes(tool.name));
   const resolve = (alias: string, status: number): ResolvedUpstreamModel => {
     if (!options.modelPool?.has(alias)) throw new TaskApiError(status, 'Unknown model alias');
     return options.modelPool.resolve(alias);
   };
   let upstreamModel: ResolvedUpstreamModel | undefined;
   let alias: string;
+  let modelSource: LoadedTaskProfile['modelSource'];
   if (isObject(options.model)) {
     if (control.allow_model_override !== true) throw new TaskApiError(403, 'Model override is not allowed by this profile');
     upstreamModel = parseModelOverride(options.model);
     alias = upstreamModel.alias;
+    modelSource = { kind: 'override' };
+  } else if (options.model === undefined && options.resumeModel?.kind === 'inline') {
+    alias = options.resumeModel.alias;
+    if (control.allowed_models && !control.allowed_models.includes(alias)) throw new TaskApiError(403, 'Model alias is not allowed by this profile');
+    const model = inline && isObject(inline.models) ? inline.models[alias] : undefined;
+    try { upstreamModel = { ...parseModelOverride(model), alias }; } catch { throw new TaskApiError(500, 'Invalid inline model configuration'); }
+    modelSource = { kind: 'inline', alias };
+  } else if (options.model === undefined && options.resumeModel?.kind === 'pool') {
+    alias = options.resumeModel.alias;
+    if (control.allowed_models && !control.allowed_models.includes(alias)) throw new TaskApiError(403, 'Model alias is not allowed by this profile');
+    upstreamModel = resolve(alias, 400);
+    modelSource = { kind: 'pool', alias };
   } else if (typeof options.model === 'string') {
     alias = options.model;
     if (control.allowed_models && !control.allowed_models.includes(alias)) throw new TaskApiError(403, 'Model alias is not allowed by this profile');
     upstreamModel = resolve(alias, 400);
+    modelSource = { kind: 'pool', alias };
   } else if (control.default_model) {
     alias = control.default_model;
     upstreamModel = resolve(alias, 500);
+    modelSource = { kind: 'pool', alias };
   } else if (inline) {
     if (typeof inline.default_model !== 'string' || !isObject(inline.models) || !isObject(inline.models[inline.default_model])) {
       throw new TaskApiError(500, 'Invalid inline default model');
     }
     alias = inline.default_model;
+    modelSource = { kind: options.modelPool?.has(alias) ? 'pool' : 'inline', alias };
     if (options.modelPool?.has(alias)) upstreamModel = resolve(alias, 500);
     else {
       const model = inline.models[alias];
@@ -207,6 +244,7 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
   } else if (options.modelPool?.defaultModel) {
     alias = options.modelPool.defaultModel;
     upstreamModel = resolve(alias, 500);
+    modelSource = { kind: 'pool', alias };
   } else throw new TaskApiError(500, 'No model configured for task profile');
   const models = upstreamModel ? { default_model: alias, models: { [alias]: {
     provider: upstreamModel.provider, model: upstreamModel.model, base_url: 'http://127.0.0.1/v1', api_key: options.localGrant ?? randomUUID(),
@@ -234,10 +272,21 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
     }
   }
 
+  if (hostTools.length && !upstreamModel) throw new TaskApiError(500, 'Host tools require a task model broker');
+  const pauseOnLimit = options.overrides?.pause_on_limit === true;
+  if (pauseOnLimit) {
+    if (control.allow_pause_on_limit !== true) throw new TaskApiError(403, 'Checkpoint pause is not allowed by this profile');
+    if (!explicitTools || !isObject(task.tool_selection) || !Array.isArray(task.tool_selection.tool_ids)) throw new TaskApiError(400, 'Checkpointed tasks require explicit local tool_selection');
+    const local = new Set([...taskWorkspaceTools, 'skill', ...hostTools.map(tool => tool.name)]);
+    if (effectiveIds.some(id => !local.has(id)) || subagents?.length || network.enabled || !upstreamModel) {
+      throw new TaskApiError(400, 'Checkpointed tasks require local tools and a task model broker');
+    }
+  }
   return {
-    ...trace, upstreamModel, usesBroker: !!upstreamModel, image: control.image, resources: { ...control.resources, ...(options.overrides?.timeout_ms === undefined ? {} : { timeout_ms: options.overrides.timeout_ms }) }, hasMcpServers: network.enabled,
+    ...trace, modelSource, pauseOnLimit, hostTools, upstreamModel, usesBroker: !!upstreamModel, image: control.image, resources: { ...control.resources, ...(options.overrides?.timeout_ms === undefined ? {} : { timeout_ms: options.overrides.timeout_ms }) }, hasMcpServers: network.enabled,
     taskConfig: { models, task: {
       ...task, task: prompt, workspace: '/workspace',
+      ...(hostTools.length ? { host_tools: hostTools.map(({ name, description, parameters }) => ({ name, description, parameters })) } : {}),
       ...(task.model === undefined ? {} : { model: alias }),
       skills_dir: '/profile/' + skills,
       mcp_config_path: mcp,

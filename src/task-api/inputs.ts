@@ -26,6 +26,7 @@ export function isMissingPath(error: unknown): boolean {
 }
 
 export interface TaskOverrides {
+  pause_on_limit?: boolean;
   tool_ids?: string[];
   recursion_limit?: number;
   max_tool_rounds?: number;
@@ -42,10 +43,14 @@ export interface TaskInput extends TaskOverrides {
 
 /** 提取提交参数。输入文件只写入工作区根目录，非法输入返回 HTTP 400。 */
 export function parseTaskInput(data: unknown): TaskInput {
-  if (!isObject(data) || Object.keys(data).some(key => !['profile', 'prompt', 'files', 'model', 'tool_ids', 'recursion_limit', 'max_tool_rounds', 'timeout_ms', 'trace_level', 'trace_stream_tokens'].includes(key))) {
+  if (!isObject(data) || Object.keys(data).some(key => !['pause_on_limit', 'profile', 'prompt', 'files', 'model', 'tool_ids', 'recursion_limit', 'max_tool_rounds', 'timeout_ms', 'trace_level', 'trace_stream_tokens'].includes(key))) {
     throw new TaskApiError(400, 'Expected profile, prompt and optional files');
   }
   const overrides: TaskOverrides = {};
+  if (data.pause_on_limit !== undefined) {
+    if (typeof data.pause_on_limit !== 'boolean') throw new TaskApiError(400, 'Invalid pause_on_limit');
+    overrides.pause_on_limit = data.pause_on_limit;
+  }
   if (data.tool_ids !== undefined) {
     if (!Array.isArray(data.tool_ids) || data.tool_ids.length > 64
         || data.tool_ids.some(id => typeof id !== 'string' || !id.trim() || id === 'office')
@@ -93,4 +98,22 @@ export function parseTaskInput(data: unknown): TaskInput {
     entries.push([name, content]);
   }
   return { ...overrides, profile, prompt, files: Object.fromEntries(entries), ...(data.model === undefined ? {} : { model: data.model as string | Record<string, unknown> }) };
+}
+
+export interface TaskResumeInput {
+  recursion_limit?: number;
+  timeout_ms?: number;
+  model?: string | Record<string, unknown>;
+}
+
+/** 恢复只开放预算和新模型授权；空请求沿用非机密任务选项。 */
+export function parseResumeInput(data: unknown): TaskResumeInput {
+  if (data === undefined) return {};
+  if (!isObject(data) || Object.keys(data).some(key => !['recursion_limit', 'timeout_ms', 'model'].includes(key))) {
+    throw new TaskApiError(400, 'Expected optional recursion_limit, timeout_ms and model');
+  }
+  const parsed = parseTaskInput({ ...data, profile: 'resume', prompt: 'resume' });
+  return { ...(parsed.recursion_limit === undefined ? {} : { recursion_limit: parsed.recursion_limit }),
+    ...(parsed.timeout_ms === undefined ? {} : { timeout_ms: parsed.timeout_ms }),
+    ...(parsed.model === undefined ? {} : { model: parsed.model }) };
 }

@@ -177,6 +177,18 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 独立任务控制平面
 
+- [ ] 私有宿主工具 Webhook、耐久幂等账本及显式授权的检查点暂停/恢复已实现，代码与 HLD 独立评审通过；全量本地验收尚未通过。权威契约见 [控制平面](control-plane.md)，Linux Docker 实测由操作者执行。
+
+  2026-12-02 本地证据（Windows / Node 24.22.1）：私有工具装配、账本重开重放、broker 工具路由、暂停授权、Docker 开关、HTTP 恢复与跨段 usage 均逐项红绿验证。新增 `tests/task-api-host-tools-resume.test.mjs` **107/107 通过**，覆盖策略边界、凭据不落盘、调用配额、并发重复、超时/中断后的变更保护、结构化错误、真实重定向拒绝、撤销、镜像变化、刷新模型授权、内联模型来源、控制器重启、恢复启动失败、并发槽位及取消。
+
+  两路评审发现的 broker 关闭早于账本写入完成、私有字段显式 null 校验、坏工具 JSON 缺少结构化错误及恢复启动窗口读到旧流均已红绿修复；进一步收紧账本完成结果与未知字段校验、开放模板暂停的显式工具授权。两路最终独立复跑新增 107 项全部通过，无剩余实现阻塞。沿用 TaskDocker、brokerFactory 和任务锁边界，不引入 Repository、Strategy 或注册表；提交与恢复的资源映射暂保留原有局部装配方式。
+
+  `npm.cmd run build` 零 TypeScript 错误；最终 `npm.cmd run test:task-api` **261 项，260 通过、1 项平台跳过、0 失败、0 取消**（`.cache/host-resume-api-final.log`）。`npm.cmd run test:task` **371 项，363 通过、7 项平台跳过、0 失败、1 取消**（`.cache/host-resume-task-final.log`）。`npm.cmd test` **521 项，501 通过、19 项平台跳过、0 失败、1 取消**（`.cache/host-resume-full-final.log`）。后两条均退出码 1，不能视为通过。
+
+  取消均来自既有 `tests/dsh-task.test.mjs:431` 综合用例触及 120 秒上限；单独复验及启用项目内 Node 编译缓存后复验也触及同一上限（`.cache/host-resume-task-recheck.log`、`.cache/host-resume-task-cached-recheck.log`）。未修改测试或放宽时间限制。独立代码评审核对确认：该用例直接启动 `dist/task/main.js`，不经过 task-api；相关 `src/task`、`src/dsh`、测试和锁文件与 `f27efce` 一致，且串行脚本在首个文件执行它，新增测试在最后。具体超时原因仍未定位，整套验收保持未完成。
+
+  待验证：既有综合用例的超时原因及全绿复验；真实 Linux Docker 的 Webhook、暂停/恢复、变更调用幂等保护、socket 挂载和平台权限。权威文档与测试脚本已同步，无新增 npm 依赖；未执行容器部署、提交或推送。
+
 - [x] 本地实现与验收完成：二进制流式上传、受 profile 约束的请求覆盖、全会话树步骤与可选 Token 轨迹、可续传 SSE、轨迹下载及幂等取消。基线为 `2aade33`，原 v1 进度协议保持兼容；权威说明见 [控制平面](control-plane.md)。Linux Docker 联调由操作者执行。
 
   2026-12-02 验收：上传、请求收窄、取消、SSE 回放、前驱查询失败与启动失败的取消竞态、慢 Docker 查询下的独立心跳、终帧游标及继承 Token 策略均有红绿证据。真实 DSH 根与具名子会话的文本、推理增量及步骤投影通过，原进度协议保持独立。代码与 HLD 两路评审发现的问题已修复并复核通过；继续共用 TaskDocker/TaskBroker I/O 边界，NdjsonTail 被 SSE 和快照复用，TaskTrace 只由结果协议调用，不增加 Repository、Strategy 或事件总线。权威文档和测试脚本已同步。末轮复核补齐游标跳过 finished 的合成终帧、已断连接不再建立监听，以及继承 Token 默认值的 400/403/自动关闭语义。

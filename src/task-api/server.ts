@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { pipeline } from 'node:stream/promises';
 import { findArtifact, listArtifacts } from './artifacts.js';
 import { createTaskDocker, validateTaskResources, type TaskDocker, type TaskResourceLimits } from './docker.js';
-import { parseTaskInput, TaskApiError } from './inputs.js';
+import { parseResumeInput, parseTaskInput, TaskApiError } from './inputs.js';
 import { isTerminal, TaskJobs, type TaskJobsOptions } from './jobs.js';
 import { eventCursor, streamEvents, traceSnapshot } from './stream.js';
 import { join } from 'node:path';
@@ -28,7 +28,7 @@ function reply(res: ServerResponse, status: number, data: unknown): void {
   res.end(JSON.stringify(data));
 }
 
-async function readBody(req: IncomingMessage): Promise<unknown> {
+async function readBody(req: IncomingMessage, allowEmpty = false): Promise<unknown> {
   const chunks: Buffer[] = [];
   let length = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -40,6 +40,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
     chunks.push(chunk);
   }
   try {
+    if (allowEmpty && length === 0) return {};
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
   } catch {
     throw new TaskApiError(400, 'Expected a UTF-8 JSON body');
@@ -76,6 +77,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, jobs: TaskJobs,
     return reply(res, 202, job);
   }
   if (req.method === 'DELETE' && id && jobIdPattern.test(id) && resource === undefined) return reply(res, 200, await jobs.cancel(id));
+  if (req.method === 'POST' && id && jobIdPattern.test(id) && resource === 'resume' && segments.length === 0) {
+    const job = await jobs.resume(id, parseResumeInput(await readBody(req, true)));
+    res.setHeader('Location', '/v1/tasks/' + job.id);
+    return reply(res, 202, job);
+  }
   if (req.method !== 'GET' || !id || !jobIdPattern.test(id) || (resource !== undefined && !['artifacts', 'events', 'trace'].includes(resource))) {
     throw new TaskApiError(404, 'Not Found');
   }
