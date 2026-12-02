@@ -76,15 +76,26 @@ export function apply(ctx: Context, config: {
   const cycleBlockThreshold = config.blockThreshold ?? Math.max(4, warnThreshold + 1);
   const histories = new WeakMap<Agent, ExecutionRecord[]>();
   const denied = new WeakSet<object>();
-  const consecutiveDenies = new WeakMap<Agent, number>();
-  const tripped = new WeakSet<Agent>();
+  const consecutiveDeniedSteps = new WeakMap<Agent, number>();
+  const deniedInStep = new WeakSet<Agent>();
+  const progressedInStep = new WeakSet<Agent>();
   const maxConsecutiveDenies = config.maxConsecutiveDenies ?? 6;
   // 固定版本的 request payload 含 Agent；在下游调用前抛错，避免发送无效模型请求。
   ctx.on('agent/request', async ({ agent }, next) => {
-    if (tripped.has(agent)) {
-      // DSH 0.2.2-rc.3 仅为 LlmError（HarnessError 子类）保留 turn/end 错误码。
-      const error = new HarnessError('Task aborted by loop guard after repeated ignored denials', 'DIAGENT_LOOP_GUARD');
-      throw LlmError.fromFailure(error, { cause: error });
+    // 同一步并发拒绝只计一次；任何正常完成都优先于拒绝，避免完成顺序影响熔断。
+    if (progressedInStep.has(agent)) {
+      progressedInStep.delete(agent);
+      deniedInStep.delete(agent);
+      consecutiveDeniedSteps.set(agent, 0);
+    } else if (deniedInStep.has(agent)) {
+      deniedInStep.delete(agent);
+      const count = (consecutiveDeniedSteps.get(agent) ?? 0) + 1;
+      consecutiveDeniedSteps.set(agent, count);
+      if (count >= maxConsecutiveDenies) {
+        // DSH 0.2.2-rc.3 仅为 LlmError（HarnessError 子类）保留 turn/end 错误码。
+        const error = new HarnessError('Task aborted by loop guard after repeated ignored denials', 'DIAGENT_LOOP_GUARD');
+        throw LlmError.fromFailure(error, { cause: error });
+      }
     }
     return next();
   }, { global: true });
@@ -100,11 +111,7 @@ export function apply(ctx: Context, config: {
       && alternatingCount(history) >= cycleBlockThreshold * 2 - 1;
     if (repeats || alternates) {
       denied.add(execution.token);
-      if (execution.agent) {
-        const count = (consecutiveDenies.get(execution.agent) ?? 0) + 1;
-        consecutiveDenies.set(execution.agent, count);
-        if (count >= maxConsecutiveDenies) tripped.add(execution.agent);
-      }
+      if (execution.agent) deniedInStep.add(execution.agent);
       return { kind: 'deny', reason: 'Loop guard: repeated tool calls returned unchanged output. Try a different approach.' };
     }
     return next();
@@ -112,7 +119,8 @@ export function apply(ctx: Context, config: {
   ctx.on('tools/post-execute', async (execution, result, next) => {
     const downstream = await next();
     if (!execution.agent || execution.parent !== undefined || denied.has(execution.token)) return downstream;
-    consecutiveDenies.set(execution.agent, 0);
+    progressedInStep.add(execution.agent);
+    consecutiveDeniedSteps.set(execution.agent, 0);
     const outputSig = outputSignature(result.content, result.isError);
     if (outputSig === undefined) {
       histories.delete(execution.agent);

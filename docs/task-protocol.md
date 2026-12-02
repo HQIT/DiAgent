@@ -84,7 +84,9 @@ node --test tests/task-protocol-schema.test.mjs
 
 输出根按 `OUTPUT_DIR` → `task.output_dir`（相对工作区）→ 绝对路径 `DIAGENT_TASK_PROTOCOL_DIR` → 当前进程目录的顺序选择。协议模式要求输出根为工作区严格子目录，或等于/位于协议目录内；越过两者均为 `invalid_config`。每次协议运行的文本副本位于 `<outputDir>/run-task/`。协议目录部署在工作区外时，在 Linux bwrap Shell 内只读，不向模型追加该目录的写产物提示；交付物仍需写到工作区。显式工作区输出保持原有产物回收行为。
 
-Shell gate 只检查顶层直接 `rm` 调用的确定性路径，保护工作区根、授权技能/只读根和协议目录；不增加挂载权限。连续循环拒绝按 Agent 隔离计数，未被循环守卫拒绝的顶层工具完成后重置；达到阈值后下一次模型请求前失败，检查点模式也返回 `loop_detected`，不暂停。
+Shell gate 只检查顶层直接 `rm` 调用的确定性路径，保护工作区根、授权技能/只读根和协议目录；不增加挂载权限。相对目标按有效 cwd 解析，跟踪简单字面量 `cd` / `builtin cd`；管道中的 cd 不影响父 cwd，后台列表使用局部 cwd。该跟踪不模拟任意条件分支或 cd 的实际执行结果；OR 路径超过 16 个候选时保守拒绝删除。`.`、`*`、`./*` 和 PWD 目标按当前目录检查，`..` / `../*` 按父目录检查，含尾斜线变体；临时子目录中的清理可放行，递归删除 `/` 或 `/*` 始终拒绝。
+
+`max_consecutive_denies` 按 Agent 统计连续有循环守卫拒绝且没有非拒绝工具进展的步骤。同一步多个拒绝只计一次，任一未被循环守卫拒绝的顶层工具完成都会重置计数，与并发完成顺序无关；嵌套委派不重置。连续无进展拒绝步骤达到阈值后，在下一次模型请求前失败，检查点模式也返回 `loop_detected`，不暂停。
 
 `DIAGENT_TASK_MODEL_SOCKET` 与 `DIAGENT_TASK_MODEL_REFRESH_PATH` 至少设置一个，才能启用 `shell`、文件工具和宿主工具。只有 refresh 时沿用 HTTP 模型桥；只有 socket 时由 DiAgent 父进程以 root 转发到 broker 子进程。内置 WASM `office` 工具已退场，配置会被拒绝；原生 LibreOffice 业务镜像通过独立的 Skills、Shell 与文件授权提供 Office 能力。
 
@@ -132,7 +134,7 @@ Shell gate 只检查顶层直接 `rm` 调用的确定性路径，保护工作区
 | 代码 | 含义 |
 | --- | --- |
 | `step_limit` | 达到任务步数上限 |
-| `loop_detected` | 连续忽略循环拒绝，在下一次模型请求前熔断 |
+| `loop_detected` | 连续有循环守卫拒绝且无非拒绝工具进展的步骤达到阈值，在下一次模型请求前熔断 |
 | `timeout` | 整段执行超时 |
 | `interrupted` | 收到 SIGINT/SIGTERM |
 | `invalid_config` | 任务配置无效 |

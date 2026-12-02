@@ -35,14 +35,14 @@ for (const command of [
   test(`denies destructive command: ${command}`, async () => {
     const decision = await guard()(command);
     assert.equal(decision.kind, 'deny');
-    assert.equal(decision.reason, 'Shell guard: destructive deletion of the workspace root or a protected directory is blocked. Leave temporary files in place; ephemeral task storage is cleaned up automatically.');
+    assert.equal(decision.reason, 'Shell guard: destructive deletion of the workspace root or a protected directory is blocked. Delete only specific temporary files or subdirectories inside the workspace.');
   });
 }
 
 for (const command of ['rm -f /tmp/a.pdf', 'rm -rf /tmp/work', 'rm -f qa_grid.jpg', 'rm -rf ./tmp_build',
   'rm -rf /workspace/tmp_build', 'rm -rf -- -scratch', 'rm -f /workspace/file',
   'echo "rm -rf /workspace"', "printf '%s' 'x; rm -rf /workspace'", 'echo rm -rf /workspace',
-  'rm -f "file;name"', 'rm -f file\\&name', 'echo ok # rm -rf /workspace',
+  'rm -f "file;name"', 'rm -f file\\&name', 'rm -rf ""', 'echo ok # rm -rf /workspace',
   'env X="a; b" rm -rf ./tmp_build', 'command -v rm', 'command -V rm']) {
   test(`allows targeted deletion or quoted text: ${command}`, async () => {
     assert.equal((await guard()(command)).kind, 'allow');
@@ -54,6 +54,62 @@ test('cwd and workdir resolve relative protected paths', async () => {
   assert.equal((await guard()('rm -f data.txt', { workdir: '/inputs' })).kind, 'deny');
   assert.equal((await guard()('rm -rf ../workspace', { cwd: '/tmp' })).kind, 'deny');
   assert.equal((await guard()('rm -rf work', { cwd: '/tmp' })).kind, 'allow');
+});
+
+for (const target of ['.', './', './//', '*', '*/', './*', './*/', '$PWD', '$PWD/', '${PWD}', '${PWD}///', '$(pwd)', '$(pwd)/']) {
+  for (const cwd of ['/tmp/build', '/workspace/tmp_build', '/workspace', '/', '/inputs', '/run']) {
+    test(`broad target ${target} respects cwd ${cwd}`, async () => {
+      assert.equal((await guard()(`rm -rf ${target}`, { cwd })).kind,
+        ['/tmp/build', '/workspace/tmp_build'].includes(cwd) ? 'allow' : 'deny');
+    });
+  }
+}
+
+for (const target of ['..', '../', '..///', '../*', '../*/']) {
+  for (const cwd of ['/tmp/build/sub', '/workspace/tmp_build/sub', '/workspace/sub', '/inputs/sub']) {
+    test(`parent target ${target} respects cwd ${cwd}`, async () => {
+      assert.equal((await guard()(`rm -rf ${target}`, { cwd })).kind,
+        ['/tmp/build/sub', '/workspace/tmp_build/sub'].includes(cwd) ? 'allow' : 'deny');
+    });
+  }
+}
+
+for (const target of ['/', '///', '/*', '/*///']) {
+  test(`filesystem root target ${target} is denied from temporary cwd`, async () => {
+    assert.equal((await guard()(`rm -rf ${target}`, { cwd: '/tmp/build' })).kind, 'deny');
+  });
+}
+
+for (const command of ['rm -rf /workspace/*/', 'rm -rf /workspace/*///', 'rm -rf /inputs/*/',
+  'cd / && rm -rf workspace', 'cd .. && rm -rf workspace', 'cd /workspace/sub; rm -rf ..',
+  'builtin cd -P -- / && rm -rf workspace', 'cd -L / && rm -rf workspace',
+  'cd "/workspace/sub"; rm -rf ../*', 'cd /tmp/build && cd /; rm -rf workspace']) {
+  test(`denies deletion after a directory change or trailing glob: ${command}`, async () => {
+    assert.equal((await guard()(command)).kind, 'deny');
+  });
+}
+
+for (const command of ['cd /tmp/build && rm -rf ./*', 'cd /workspace/tmp_build && rm -rf *',
+  'cd /workspace/sub; rm -rf *', 'cd /tmp/build && builtin cd -- child; rm -rf .',
+  'cd /tmp/build | cat; rm -rf /tmp/build/*/']) {
+  test(`allows deletion in a temporary subdirectory after cd: ${command}`, async () => {
+    assert.equal((await guard()(command)).kind, 'allow');
+  });
+}
+
+for (const command of ['cd /tmp/build | rm -rf *', 'cd /tmp/build & rm -rf *',
+  'cd /tmp/build | cat; rm -rf *', 'cd /tmp/build & wait; rm -rf *',
+  'cd /tmp/build && echo ready & rm -rf *', 'cd /tmp/build || rm -rf *',
+  'cd / && rm -rf workspace & wait',
+  'cd / || echo failed; rm -rf workspace',
+  'cd "$UNKNOWN"; rm -rf *', 'cd /tmp/*; rm -rf *', 'cd /tmp/build extra; rm -rf *']) {
+  test(`does not transfer pipeline, background or dynamic cd into parent cwd: ${command}`, async () => {
+    assert.equal((await guard()(command)).kind, 'deny');
+  });
+}
+
+test('relative cd uses the configured workspace parent', async () => {
+  assert.equal((await guard({ workspace: '/tmp/dir/workspace' })('cd .. && rm -rf workspace')).kind, 'deny');
 });
 
 test('only top-level shell and bash calls are inspected', async () => {

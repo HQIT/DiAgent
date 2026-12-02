@@ -308,7 +308,7 @@ TaskRecord 示例：
 }
 ```
 
-`status` 可取 `starting`、`running`、`paused`、`completed`、`failed`、`cancelled`。后四项为当前容器段终态，均可列出及下载已生成的部分产物。获准暂停的任务可通过恢复端点继续执行。`trace_level`、`trace_stream_tokens` 返回生效的轨迹设置；升级前已有记录省略时视为关闭。`finished_at`、`exit_code`、`steps`、`summary`、`error_code`、`error`、`checkpoint_ref` 和 `usage` 按实际可用信息返回。`error_code` 是执行器或控制平面的稳定失败标识，`error` 是可读说明。`summary` 最多 4096 字符。检查点仅在调用者显式请求恢复时使用。
+`status` 可取 `starting`、`running`、`paused`、`completed`、`failed`、`cancelled`。后四项为当前容器段终态，均可列出及下载已生成的部分产物。获准暂停的任务可通过恢复端点继续执行。`trace_level`、`trace_stream_tokens` 返回生效的轨迹设置；升级前已有记录省略时视为关闭。`finished_at`、`exit_code`、`steps`、`summary`、`error_code`、`error`、`checkpoint_ref` 和 `usage` 按实际可用信息返回。`error_code` 是执行器或控制平面的稳定失败标识；控制平面透传执行器失败码，包括步数超限 `step_limit` 和循环熔断 `loop_detected`。`error` 是可读说明。`summary` 最多 4096 字符。检查点仅在调用者显式请求恢复时使用。
 
 | HTTP 状态 | 含义 |
 | --- | --- |

@@ -123,6 +123,24 @@ test('protocol directory supplies the default output and explicit output setting
     join(directory, 'external-output'));
 });
 
+test('relative protocol directory is omitted from shell guard protected roots', async context => {
+  context.mock.property(process, 'platform', 'linux');
+  const { directory, home, workspace } = await taskFixture(context, { tool_selection: { tool_ids: ['shell'] } });
+  const config = await loadTaskConfig({ TASK_CONFIG: join(directory, 'task.json'),
+    DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_MODEL_SOCKET: join(directory, 'model.sock'),
+    DIAGENT_TASK_PROTOCOL_DIR: 'relative-control' });
+  assert.equal(config.protocolDir, undefined);
+  const rows = JSON.parse(await readFile(await writeTaskProfile(config, home, workspace), 'utf8'));
+  assert.deepEqual(rows.at(-1).insert.find(row => row.id === 'diagent-shell-guard').config.protectedRoots, []);
+});
+
+test('absolute protocol directory is normalized before profile assembly', async context => {
+  const { directory } = await taskFixture(context);
+  const config = await loadTaskConfig({ TASK_CONFIG: join(directory, 'task.json'),
+    DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_PROTOCOL_DIR: directory + '/control/../protocol/' });
+  assert.equal(config.protocolDir, join(directory, 'protocol'));
+});
+
 test('profiles omit artifact hints when run files are outside the writable workspace', async context => {
   const { config, home, directory } = await taskFixture(context, { subagents: [{
     name: 'reviewer', description: 'Review inputs', prompt: 'Read inputs', tool_selection: { tool_ids: [] },

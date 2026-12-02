@@ -13,7 +13,7 @@ function guard(config = {}) {
   const handlers = new Map();
   apply({ on(event, handler) { handlers.set(event, handler); } }, config);
   const agent = {};
-  const run = async (name, args, text = 'unchanged output', isError = false, owner = agent, parent = undefined) => {
+  const run = async (name, args, text = 'unchanged output', isError = false, owner = agent, parent = undefined, beforePost = undefined) => {
     const execution = { agent: owner, name, arguments: args, token: {}, ...(parent === undefined ? {} : { parent }) };
     const decision = await (handlers.get('tools/pre-execute')?.(execution, async () => ({ kind: 'allow' }))
       ?? { kind: 'allow' });
@@ -23,6 +23,7 @@ function guard(config = {}) {
       }, async () => ({ kind: 'accept' }));
       return decision;
     }
+    await beforePost;
     const result = { isError, content: [{ type: 'text', text }] };
     return await (handlers.get('tools/post-execute')?.(execution, result, async () => ({ kind: 'accept' }))
       ?? { kind: 'accept' });
@@ -36,6 +37,7 @@ test('consecutive denials trip only their agent before the next request', async 
   const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 2 });
   await run('inspect', {});
   await run('inspect', {});
+  await run.request();
   assert.equal((await run('inspect', {})).kind, 'deny');
   await run.request();
   assert.equal((await run('inspect', {})).kind, 'deny');
@@ -50,10 +52,14 @@ test('a non-denied top-level completion resets the denial counter', async () => 
   const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 2 });
   await run('inspect', {});
   await run('inspect', {});
+  await run.request();
   await run('inspect', {});
+  await run.request();
   await run('edit', {}, 'new evidence');
+  await run.request();
   await run('inspect', {});
   await run('inspect', {});
+  await run.request();
   assert.equal((await run('inspect', {})).kind, 'deny');
   assert.deepEqual(await run.request(), { model: 'fixture' });
   await run('inspect', {});
@@ -64,7 +70,9 @@ test('nested completions cannot reset top-level denials', async () => {
   const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 2 });
   await run('inspect', {});
   await run('inspect', {});
+  await run.request();
   await run('inspect', {});
+  await run.request();
   await run('bash', {}, 'ok', false, undefined, {});
   await run('inspect', {});
   await assert.rejects(run.request(), error => error.code === 'DIAGENT_LOOP_GUARD');
@@ -74,10 +82,45 @@ test('the default circuit breaker tolerates five denials and trips on the sixth'
   const run = guard({ warnThreshold: 2, blockThreshold: 3 });
   await run('inspect', {});
   await run('inspect', {});
-  for (let count = 0; count < 5; count++) assert.equal((await run('inspect', {})).kind, 'deny');
-  assert.deepEqual(await run.request(), { model: 'fixture' });
+  await run.request();
+  for (let count = 0; count < 5; count++) {
+    assert.equal((await run('inspect', {})).kind, 'deny');
+    assert.deepEqual(await run.request(), { model: 'fixture' });
+  }
   await run('inspect', {});
   await assert.rejects(run.request(), error => error instanceof HarnessError && error.code === 'DIAGENT_LOOP_GUARD');
+});
+
+for (const progressFirst of [false, true]) {
+  test(`parallel progress ${progressFirst ? 'before' : 'after'} a denial prevents aborting the next step`, async () => {
+    const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 1 });
+    await run('inspect', {});
+    await run.request();
+    // 同一步的调用已进入 pre-execute 后，控制合法调用完成和拒绝的相对顺序。
+    let complete;
+    const waiting = new Promise(resolve => { complete = resolve; });
+    const progress = run('inspect', {}, 'unchanged output', false, undefined, undefined, waiting);
+    await run('inspect', {});
+    if (progressFirst) { complete(); await progress; }
+    assert.equal((await run('inspect', {})).kind, 'deny');
+    if (!progressFirst) { complete(); await progress; }
+    assert.deepEqual(await run.request(), { model: 'fixture' });
+  });
+}
+
+test('parallel denials count once per step and abort after consecutive denied steps', async () => {
+  const run = guard({ warnThreshold: 2, blockThreshold: 3, maxConsecutiveDenies: 2 });
+  await run('inspect', {});
+  await run('inspect', {});
+  await run.request();
+  const first = await Promise.all([run('inspect', {}), run('inspect', {}), run('inspect', {})]);
+  assert.deepEqual(first.map(result => result.kind), ['deny', 'deny', 'deny']);
+  assert.deepEqual(await run.request(), { model: 'fixture' });
+  await Promise.all([run('inspect', {}), run('inspect', {})]);
+  let requests = 0;
+  await assert.rejects(run.request(undefined, async () => { requests++; }),
+    error => error instanceof HarnessError && error.code === 'DIAGENT_LOOP_GUARD');
+  assert.equal(requests, 0);
 });
 
 test('incrementing filenames warn on the third result and block the fifth call', async () => {
@@ -275,8 +318,11 @@ test('changing either ping-pong output resets the alternating streak', async () 
   assert.equal(results[7].additionalContexts.length, 1);
 });
 
-for (const stubborn of [false, true]) {
-test(`real DSH ${stubborn ? 'aborts ignored denials before another upstream request' : 'emits loop context and denies execution through the tool pipeline'}`, { timeout: 60_000 }, async context => {
+for (const mode of ['recover', 'stubborn', 'parallel-denials', 'progress-first', 'progress-last']) {
+test(`real DSH loop guard: ${mode}`, { timeout: 60_000 }, async context => {
+  const stubborn = ['stubborn', 'parallel-denials'].includes(mode);
+  const mixed = mode.startsWith('progress-');
+  const mixedStep = mode === 'progress-first' ? 4 : 5;
   await mkdir(resolve('.cache'), { recursive: true });
   const directory = await mkdtemp(resolve('.cache/loop-guard-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -286,10 +332,20 @@ test(`real DSH ${stubborn ? 'aborts ignored denials before another upstream requ
     for await (const chunk of request) raw += chunk;
     requests.push(JSON.parse(raw));
     const number = requests.length;
-    const toolCall = number <= (stubborn ? 6 : 5);
-    const delta = toolCall ? { tool_calls: [{ index: 0, type: 'function', id: `read-${number}`, function: {
+    const toolCall = number <= (mixed ? mixedStep : stubborn ? 6 : 5);
+    const repeated = { index: 0, type: 'function', id: `read-${number}`, function: {
       name: 'read', arguments: JSON.stringify({ file_path: join(directory, 'input.txt') }),
-    } }] } : { content: 'Stopped repeating' };
+    } };
+    const progress = { index: 1, type: 'function', id: `progress-${number}`, function: {
+      name: 'read', arguments: JSON.stringify({ file_path: join(directory, 'progress.txt') }),
+    } };
+    let calls = [repeated];
+    if (number >= 5 && mode === 'parallel-denials') calls = [repeated,
+      { ...repeated, index: 1, id: `second-${number}` }, { ...repeated, index: 2, id: `third-${number}` }];
+    if (number === mixedStep && mixed) calls = mode === 'progress-first'
+      ? [{ ...repeated, id: `progress-${number}` }, { ...repeated, index: 1 }]
+      : [repeated, progress];
+    const delta = toolCall ? { tool_calls: calls } : { content: 'Stopped repeating' };
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     response.write('data: ' + JSON.stringify({
       id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
@@ -300,11 +356,13 @@ test(`real DSH ${stubborn ? 'aborts ignored denials before another upstream requ
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   context.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   await writeFile(join(directory, 'input.txt'), 'same evidence');
+  await writeFile(join(directory, 'progress.txt'), 'new evidence');
   const configPath = join(directory, 'task.json');
   await writeFile(configPath, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
     provider: 'openai', model: 'fixture', base_url: `http://127.0.0.1:${server.address().port}/v1`,
   } } }, task: { task: 'Inspect inputs', workspace: directory,
-    ...(stubborn ? { loop_guard: { max_consecutive_denies: 2 } } : {}) } }));
+    ...(mode === 'progress-first' ? { max_parallel_tools: 1 } : {}),
+    ...(stubborn || mixed ? { loop_guard: { max_consecutive_denies: mixed ? 1 : 2 } } : {}) } }));
   const config = await loadTaskConfig({ TASK_CONFIG: configPath, DIAGENT_ENABLE_DIOS_EVENTS: 'false' });
   const turnEvents = [];
   const turn = runDshTask(config, directory, AbortSignal.timeout(50_000), () => {}, {
@@ -317,9 +375,13 @@ test(`real DSH ${stubborn ? 'aborts ignored denials before another upstream requ
     return true;
   });
   else assert.equal(await turn, 'Stopped repeating');
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, mixed ? mixedStep + 1 : 6);
   assert.match(JSON.stringify(requests[3].messages), /Loop guard/);
-  assert.ok(requests[5].messages.some(message => message.role === 'tool'
-    && message.tool_call_id === 'read-5' && /Loop guard/.test(JSON.stringify(message.content))));
+  const deniedStep = mixed ? mixedStep : 5;
+  assert.ok(requests[deniedStep].messages.some(message => message.role === 'tool'
+    && message.tool_call_id === `read-${deniedStep}` && /Loop guard/.test(JSON.stringify(message.content))));
+  if (mixed) assert.ok(requests[mixedStep].messages.some(message => message.role === 'tool'
+    && message.tool_call_id === `progress-${mixedStep}`
+    && new RegExp(mode === 'progress-first' ? 'same evidence' : 'new evidence').test(JSON.stringify(message.content))));
 });
 }

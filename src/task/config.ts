@@ -463,7 +463,8 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
     systemPrompt: text(task.system_prompt || app.AGENT_SYSTEM_PROMPT || env.AGENT_SYSTEM_PROMPT,
       'task.system_prompt', '你是用户的助理。按用户给定的任务完成工作，并清楚说明结果。'),
     workspace,
-    protocolDir: env.DIAGENT_TASK_PROTOCOL_DIR,
+    protocolDir: env.DIAGENT_TASK_PROTOCOL_DIR && isAbsolute(env.DIAGENT_TASK_PROTOCOL_DIR)
+      ? resolve(env.DIAGENT_TASK_PROTOCOL_DIR) : undefined,
     outputDir,
     resultFile,
     logFile,
