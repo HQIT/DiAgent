@@ -102,6 +102,31 @@ test('task schema accepts optional loop guard controls and bounds their memory c
   }
 });
 
+test('task schema accepts shell guard opt-out and rejects unknown fields', async () => {
+  const validate = new Ajv({ strict: false }).compile(await schema('task-config.schema.json'));
+  const config = { models: { models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://model.test/v1',
+  } } }, task: { task: 'Inspect data', shell_guard: { enabled: false } } };
+  assert.equal(validate(config), true, JSON.stringify(validate.errors));
+  for (const shell_guard of [null, [], false, { enabled: 'false' }, { typo: true }]) {
+    assert.equal(validate({ ...config, task: { ...config.task, shell_guard } }), false, JSON.stringify(shell_guard));
+  }
+});
+
+test('task schema bounds the consecutive denial limit', async () => {
+  const validate = new Ajv({ strict: false }).compile(await schema('task-config.schema.json'));
+  const config = { models: { models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://model.test/v1',
+  } } }, task: { task: 'Inspect data' } };
+  for (const max_consecutive_denies of [1, 2, 6, 128]) {
+    assert.equal(validate({ ...config, task: { ...config.task, loop_guard: { max_consecutive_denies } } }), true,
+      JSON.stringify(validate.errors));
+  }
+  for (const max_consecutive_denies of [null, 0, 129, 1.5, '2']) {
+    assert.equal(validate({ ...config, task: { ...config.task, loop_guard: { max_consecutive_denies } } }), false);
+  }
+});
+
 test('task events carry their type-specific fields', async () => {
   const validate = ajv.compile(await schema('task-events.schema.json'));
   const events = [

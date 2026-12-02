@@ -109,13 +109,21 @@
         "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
         "recursion_limit": { "type": "integer", "minimum": 1 },
         "on_step_limit": { "enum": ["fail", "pause"] },
+        "shell_guard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true }
+          }
+        },
         "loop_guard": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "enabled": { "type": "boolean", "default": true },
             "warn_threshold": { "type": "integer", "minimum": 2, "maximum": 127 },
-            "block_threshold": { "type": "integer", "minimum": 3, "maximum": 128 }
+            "block_threshold": { "type": "integer", "minimum": 3, "maximum": 128 },
+            "max_consecutive_denies": { "type": "integer", "minimum": 1, "maximum": 128, "default": 6 }
           },
           "description": "Warning count must be below block count (validated at runtime). Counts apply to calls or full alternating cycles."
         },

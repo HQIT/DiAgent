@@ -121,7 +121,9 @@ npm run test:task
 
 试点支持 OpenAI-compatible 模型、指定 Skills 与 Streamable HTTP MCP，保留配置的结果文件名和任务退出码。一次性任务的每轮模型请求仅在配置 `task.temperature` 时发送温度，范围为 0–2，允许显式 `0`；省略时由模型提供方决定。具名子 Agent 的存量配置、独立触发器及 Chat/SSE 按兼容基线验收。 [v0.1 兼容基线](docs/2026-11-diagent-v0.1-compatibility-baseline.md)
 
-Task profile 关闭桌面展示和文件引用提示，不注入 Harness 身份。`task.append_output_dir_hint` 默认 `true`，为主 Agent 和具名子 Agent 追加运行产物目录；设为 `false` 后由调用方的提示词约定目录，运行器仍按原输出配置收集结果。
+Task profile 关闭桌面展示和文件引用提示，不注入 Harness 身份。`task.append_output_dir_hint` 默认 `true`，为主 Agent 和具名子 Agent 追加工作区内的运行产物目录；设为 `false` 或运行目录位于工作区外时省略，由调用方约定可写产物位置。
+
+配置绝对路径 `DIAGENT_TASK_PROTOCOL_DIR` 且省略 `OUTPUT_DIR` / `task.output_dir` 时，日志和结果文本默认写入该目录的 `run-task/`，协议文件与可写工作区分离。显式输出设置优先；协议模式只接受工作区严格子目录或协议目录及其子目录。工作区外的运行目录不登记 `artifacts`。Linux Shell 的 bwrap 保持工作区和 `/tmp` 可写、其余路径只读；协议目录应部署在工作区外。任务删除运行目录后，入口会重建文本目录；文本副本 I/O 失败只报告诊断，不改变协议记录的执行状态与步数。独立 HTTP 控制器仍显式使用 `/workspace/output` 以兼容产物回收。
 
 ### 独立任务 HTTP 接口
 
@@ -177,7 +179,11 @@ Task 默认开启通用 `diagent-loop-guard`，每个 Agent 独立保留最近�
 
 可选 `task.loop_guard` 接受 `enabled`（默认 `true`）、`warn_threshold`（整数 2–127，默认 3）和 `block_threshold`（整数 3–128；普通重复默认 5，错误和双循环默认 4）。显式阈值适用于全部模式，双循环按完整周期计；告警数必须小于阻断数。只调高告警阈值时，错误和双循环的默认阻断数至少为告警数加一。窗口按阻断阈值扩展，最多 256 条哈希摘要；`{"enabled":false}` 完全关闭。检测依据已完成的结果，已并行放行的调用不会撤回。超过 8192 字符或含非文本块的结果保守重置历史，避免局部采样误判；错误输出中只含数字的变化视为同一错误。该启发式保护不替代步数、超时或工具配额。
 
+`task.loop_guard.max_consecutive_denies` 为整数 1–128，默认 6，按 Agent 统计连续有循环守卫拒绝且没有非拒绝工具进展的步骤。同一步多个拒绝只计一次；任一未被循环守卫拒绝的顶层工具完成都会重置计数，与并发完成顺序无关，嵌套委派不重置。连续无进展拒绝步骤达到阈值后，在下一次模型请求前熔断，任务以 `failed / loop_detected` 结束，检查点模式也不会暂停。
+
 Linux 一次性任务提供旧名 `shell(command, cwd?, timeout?)`。相对工作目录以任务工作区为起点，超时单位为秒，默认 300 秒、最长 1800 秒。命令由 DSH Bash 前台执行，返回旧版的 `exit_code`、`stdout` 和 `stderr` 文本。命令使用 DSH 的非登录 Bash、权限策略、环境变量过滤和输出截尾规则。依赖登录环境或特定输出截断行为的存量调用仍须验证。
+
+有 Shell 的 Task 默认装配 `diagent-shell-guard`；`task.shell_guard: {"enabled":false}` 可关闭。它检查顶层 `shell` / `bash` 中直接调用的 `rm`，阻止递归删除工作区根、其祖先，以及删除授权只读根或协议目录。相对目标按有效 cwd 解析，跟踪简单字面量 `cd` / `builtin cd`；管道中的 cd 不影响父 cwd，后台列表使用局部 cwd。该跟踪不模拟任意条件分支或 cd 的实际执行结果；OR 路径超过 16 个候选时保守拒绝删除。`.`、`*`、`./*`、`$PWD` 等宽泛目标及其尾斜线变体按当前目录检查，`..` / `../*` 按父目录检查，因此 `/tmp/build` 或工作区临时子目录中的清理可放行；`/` 与 `/*` 的递归删除始终拒绝。检查处理引号、转义、命令分隔与常见执行前缀；除这些确定性目标外，不执行变量、通配或脚本求值。动态脚本和符号链接的访问边界仍由内核沙箱承担。
 
 旧 Git 工作流可通过容器环境注入 `GIT_PLATFORM_TOKEN`。DiAgent 仅在兼容 `shell` 委派的 Bash 调用中显式注入该值。任务工作区的 `.env` 无法为它提供值。执行的脚本应避免把凭据写入输出或文件。
 
@@ -321,7 +327,8 @@ docker compose up --build agent-task
 | `recursion_limit` | number | 否 | Task `200` | Agent 递归/步数上限；Chat 默认仍为 100 |
 | `on_step_limit` | string | 否 | 环境变量行为 | Task 超限 `fail` 或 `pause`，显式值优先 |
 | `compaction` | object | 否 | 按模型窗口缩放 | Task 自动压缩、触发比例及 Token 预留，见上方说明 |
-| `loop_guard` | object | 否 | 启用 | Task 通用工具循环保护及告警/阻断阈值，见上方说明 |
+| `loop_guard` | object | 否 | 启用 | Task 通用工具循环保护及告警/阻断/连续拒绝熔断阈值，见上方说明 |
+| `shell_guard` | object | 否 | 有 Shell 时启用 | 仅接受布尔 `enabled`，通用破坏性删除 gate |
 
 #### 工作区配置
 
@@ -340,7 +347,7 @@ docker compose up --build agent-task
 |------|------|------|--------|------|
 | `output.log_file` | string | 否 | `task.log` | 执行日志文件名 |
 | `output.result_file` | string | 否 | `task_result.txt` | 最终结果文件名 |
-| `output_dir` | string | 否 | 当前目录 | 输出目录（相对 workspace） |
+| `output_dir` | string | 否 | 协议目录，否则当前目录 | 输出目录（相对 workspace）；`OUTPUT_DIR` 优先 |
 
 #### 触发配置
 

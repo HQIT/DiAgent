@@ -8,13 +8,13 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 - [x] 将 `origin/rewrite/dsh-v0.1`（`c7612ac`，含 PR #15）合并至控制平面分支，保留双方功能与全部测试。Task 本地脚本与 CI 的完整 Node 参数逐字一致，同时包含 loop-guard、task-trace 和既有 API 测试，control 构建/测试/发布步骤保留。
 
-  2026-12-02 本地证据（Windows / Node 24.18.0）：`npm run build` 零错误；五个定向文件 **169 项，168 通过、1 项 Linux 专用跳过、0 失败/取消**（`.cache/pr16-merge-targeted.log`）；`npm run test:task-api` 最终 **322 项，321 通过、1 项 Unix 权限测试跳过、0 失败/取消**（`.cache/pr16-merge-task-api-final.log`）。控制平面显式写入原默认 100，独立 Task 默认仍为 200；已授权 HTTP 暂停模式映射为显式 `on_step_limit`，避免公共模板绕过授权或覆盖已批准暂停。三个兼容用例均先失败再通过，既有配置深比较保留并补齐显式字段，权威控制平面文档同步。
+  2026-12-02 本地证据（Windows / Node 24.18.0）：`npm run build` 零错误；五个定向文件 **169 项，168 通过、1 项 Linux 专用跳过、0 失败/取消**；`npm run test:task-api` 最终 **322 项，321 通过、1 项 Unix 权限测试跳过、0 失败/取消**。控制平面显式写入原默认 100，独立 Task 默认仍为 200；已授权 HTTP 暂停模式映射为显式 `on_step_limit`，避免公共模板绕过授权或覆盖已批准暂停。三个兼容用例均先失败再通过，既有配置深比较保留并补齐显式字段，权威控制平面文档同步。
 
   独立代码/HLD 评审通过。实际调用者为 TaskJobs 提交/恢复、loadTaskProfile/applyOverrides 和 Docker 配置边界；在原装配位置物化策略，未增加接口、策略层或运行依赖。控制平面隔离复制清单 smoke 独立 **1/1 通过**，PR #15 的配置/schema、循环守卫及相关测试与目标分支逐文件一致。`git diff --check` 与 tracked 文件冲突标记扫描通过。原 worktree 的 Git 元数据只读，合并与提交使用项目 `.cache/pr16-integration.git` 内的独立元数据；以 Git bundle 交付，原分支引用更新待父 Agent 执行。未推送，Linux task-base/control 镜像验收由父 Agent 执行。
 
-- [x] `TaskTrace.observe()` 在读取或删除调用关联前忽略非 append 工具结果替换事件。新增文件协议用例使用 `surfaceOp: { op: 'replace', startSeq: 17, endSeq: 17 }`，先复现多余 `tool_result`（`.cache/pr16-trace-surface-red.log`），再验证普通及显式 append 各记录一次、工具名与耗时有效、序号连续（`.cache/pr16-trace-surface-green.log`）。
+- [x] `TaskTrace.observe()` 在读取或删除调用关联前忽略非 append 工具结果替换事件。新增文件协议用例使用 `surfaceOp: { op: 'replace', startSeq: 17, endSeq: 17 }`，先复现多余 `tool_result`，再验证普通及显式 append 各记录一次、工具名与耗时有效、序号连续。
 
-  最终验证（Windows / Node 24.18.0）：`npm run build` 零错误；指定五个文件 **170 项，169 通过、1 项 Linux 专用跳过、0 失败/取消**（`.cache/pr16-final-targeted.log`）；`npm run test:task-api` **323 项，322 通过、1 项 Unix 权限测试跳过、0 失败/取消**（`.cache/pr16-final-task-api.log`）。独立代码/HLD 评审均通过并各自复跑新用例 **1/1 通过**。实际调用链为 runDshTurn 全会话树通知 → TaskResultProtocol.observeTrace → TaskTrace.observe；进度与轨迹各自保留同等过滤，无需为单行判定增加模块或策略抽象。`git diff --check` 和 tracked 文件冲突标记扫描通过。未修改开发 `node_modules`，未推送或执行 Docker；父 Agent 仍需导入隔离提交并完成 Linux task-base/control 镜像验收。本机自动 SSH 签名引用的公钥不存在，两个隔离本地提交仅按命令关闭签名，未修改全局配置。
+  最终验证（Windows / Node 24.18.0）：`npm run build` 零错误；指定五个文件 **170 项，169 通过、1 项 Linux 专用跳过、0 失败/取消**；`npm run test:task-api` **323 项，322 通过、1 项 Unix 权限测试跳过、0 失败/取消**。独立代码/HLD 评审均通过并各自复跑新用例 **1/1 通过**。实际调用链为 runDshTurn 全会话树通知 → TaskResultProtocol.observeTrace → TaskTrace.observe；进度与轨迹各自保留同等过滤，无需为单行判定增加模块或策略抽象。`git diff --check` 和 tracked 文件冲突标记扫描通过。未修改开发 `node_modules`，未推送或执行 Docker；父 Agent 仍需导入隔离提交并完成 Linux task-base/control 镜像验收。本机自动 SSH 签名引用的公钥不存在，两个隔离本地提交仅按命令关闭签名，未修改全局配置。
 
 ## 下一步 · DiOS 任务反馈与执行轨迹
 
@@ -30,9 +30,9 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
   TDD 证据（Windows / Node 24.22.1）：Office 用例对空实现先报告注册仍存在；候选 UI/实验/原生包用例先报告目录未删除；嵌套 source maps 用例先报告 map 仍存在，三轮分别实现后通过。最终 `node --test tests/prune-runtime.test.mjs` **11 项全部通过**，同时覆盖三条注册各自缺失/重复时抛错、缺失预期 WASM 包时不改 profile、保留协议包和运行文件、CLI 与 CRLF。fixture 全部位于项目 `.cache` 并由测试清理，开发 `node_modules` junction 未修改。
 
-  首轮 `npm test` 为 189 项、170 通过、18 平台跳过，既有 Task 综合集成用例触及 120 秒上限而取消（日志 `.cache/runtime-tests.log`）。同一用例单独重跑耗时 80.5 秒通过（`.cache/runtime-task-recheck.log`），没有修改实现或放宽超时；首轮超时原因未确定。
+  首轮 `npm test` 为 189 项、170 通过、18 平台跳过，既有 Task 综合集成用例触及 120 秒上限而取消。同一用例单独重跑耗时 80.5 秒通过，没有修改实现或放宽超时；首轮超时原因未确定。
 
-  最终 `npm test`（含 `npm run build`）运行全部 11 个测试文件：**189 项，171 通过、18 平台跳过、0 失败、0 取消**，日志 `.cache/runtime-tests-final.log`。同一 Task 综合用例在全量复验中耗时 79.9 秒通过。工作流 YAML、Compose 双目标和八个 Task 测试文件的逐字一致性检查通过，`git diff --check` 干净。Docker 专用 ignore 已放行新脚本路径，独立代码评审复核通过；历史固定提交构建示例已标明仅适用于历史目标。
+  最终 `npm test`（含 `npm run build`）运行全部 11 个测试文件：**189 项，171 通过、18 平台跳过、0 失败、0 取消**。同一 Task 综合用例在全量复验中耗时 79.9 秒通过。工作流 YAML、Compose 双目标和八个 Task 测试文件的逐字一致性检查通过，`git diff --check` 干净。Docker 专用 ignore 已放行新脚本路径，独立代码评审复核通过；历史固定提交构建示例已标明仅适用于历史目标。
 
 - [x] 本地 Linux Docker 构建与裁剪后全量回归及基准实测完成：使用 `docker build` 构建 `diagent-task-base:slim-test` 与 `diagent-service:slim-test`（两张镜像均为 `1.43 GB`，容器内 `/app/node_modules` 为 `757 MiB`，较此前已裁 WASM 的 `chatecnu/diagent-office-runtime:0.2` 的 `2.06 GB` / `1,090 MiB` 再降 `630 MB` / `-30.6%`）。在新构建镜像内运行完整 CI 测试清单：`task-base` 9 个文件（含 `prune-runtime`）**103/103 全通过**，`service` `dsh-service.test.mjs` **77 通过、1 项非 Linux 专用跳过、0 失败**。同口径零延迟模拟模型基准实测：Service 纯文本单轮启动 P50 由 `3,967 ms` 降至 `1,588 ms`（-60.0%）、峰值 RSS 由 `385.9 MiB` 降至 `319.2 MiB`（-17.3%）；Service 5 并发 P50 由 `6,452 ms` 降至 `2,871 ms`、峰值 RSS 由 `1,792.2 MiB` 降至 `1,425.6 MiB`（-20.5%）；Task 4 步混合工具链总耗时由 `6,271 ms` 降至 `3,085 ms`（步间 `63/76/45 ms`）、峰值 RSS 由 `543.3 MiB` 降至 `469.4 MiB`。远程 CI 与 Registry 镜像发布仍由操作者执行。
 
@@ -44,6 +44,14 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 - [ ] 让目标环境分别按 digest 选择 task 和 service，走现有 [Reviewer 切换与回滚验收](2026-11-reviewer-cutover.md)，并验证常驻容器实际使用的镜像和回滚。两类镜像可独立切换，常驻服务切换还需满足下方兼容项。
 
 ## 当前工作
+
+- [x] 修复工作区隔离与执行守卫的五项评审意见：Shell 按有效 cwd 检查当前/父目录及尾斜线 glob，跟踪简单 cd 并隔离管道和后台目录状态；循环熔断按连续有拒绝且无非拒绝工具进展的步骤计数，取消永久锁存；协议目录仅保留规范化的非空绝对路径，拒绝文案与契约文档同步。
+
+  2026-12-02 TDD 与验收（Windows / Node **24.22.1**）：cwd、命令序列、并发步骤计数、协议路径和中性文案均先复现失败再通过。构建通过；指定五个测试文件 **383 项，381 通过、2 项 Linux 专用跳过**；`npm run test:task-api` **323 项，322 通过、1 项 Unix 权限测试跳过**，均无失败或取消。代码/HLD 双审通过；评审发现的后台作用域、OR 分支及并发顺序覆盖已修复复验。Shell 解析和循环状态留在既有 Cordis 插件，loadTaskConfig 负责路径规范化，无新公共接口或依赖。`git diff --check` 通过。未修改开发 node_modules，改动保留未暂存，未提交或推送；Linux Docker 全量验收由父 Agent 执行。
+
+- [x] 通用任务隔离与执行守卫的实现和本地验收：协议输出默认置于协议目录，文本副本 I/O 不覆盖执行终态；Shell 保护工作区根与只读目录；循环拒绝在下一次模型请求前熔断。收尾文本写入共用私有 helper，守卫沿用 Cordis 钩子，未增加运行依赖。
+
+  2026-12-02 历史验证（Windows / Node 24.18.0）：构建通过，六个定向文件 257 项（255 通过、2 项 Linux 专用跳过），Task API 323 项（322 通过、1 项 Unix 权限测试跳过），均无失败或取消。代码/HLD 双审通过。Linux task-base/control 容器回归仍由操作者执行，重点验证真实 Shell 删除运行目录、检查点恢复及 bwrap 工作区外协议目录只读。
 
 - [x] 压缩事件去重、压缩阈值配置、显式步数暂停/失败与通用循环守卫。按 `observe` 文件协议、配置/schema、生成 profile 和 Cordis 工具执行钩子逐项红绿验证；未注入步数倒计时或收尾提示，未修改开发依赖目录。Linux 容器复验及提交发布由操作者执行。
 
@@ -73,7 +81,7 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
   初始化回归首轮因 SDK 默认 10 秒上限失败；对照诊断显示修改前 profile 也出现 13.128 秒正常启动，精简 profile 约 9.6 秒正常启动，均无 Cordis 缺服务错误。真实 MCP 工具发现延迟 10.5 秒的用例先复现初始化超时，再在共享启动层设置 30 秒初始化上限后通过；整体超时和取消继续由调用方 signal 控制，无自动重试。独立代码与 HLD 评审均通过，已修正身份前缀精确断言并补齐子角色 HTTP 拒绝。设计继续复用 `writeProfile`、工具名单与角色资源隔离；无需引入能力注册表、Strategy 或 Factory。
 
-  `npm run build` 通过。最终 `node --test --test-concurrency=1` 运行 `dsh-service`、`dsh-task`、`publish-event`、`task-result-protocol`、`task-tool-events`、`task-host-tools`、`task-custom-skills`、`task-protocol-schema`、`task-artifacts`、`standalone-task-api` 十个测试文件：**178 项，160 通过、18 平台跳过、0 失败**。本地日志为 `.cache/slim-tests-final.log`；`git diff --check` 通过。内存测量口径和后续修复仅登记在下方专节，未实现。
+  `npm run build` 通过。最终 `node --test --test-concurrency=1` 运行 `dsh-service`、`dsh-task`、`publish-event`、`task-result-protocol`、`task-tool-events`、`task-host-tools`、`task-custom-skills`、`task-protocol-schema`、`task-artifacts`、`standalone-task-api` 十个测试文件：**178 项，160 通过、18 平台跳过、0 失败**。本地日志为 ；`git diff --check` 通过。内存测量口径和后续修复仅登记在下方专节，未实现。
 
   改动文件：`src/dsh/profile.ts`、`src/dsh/task-runtime.ts`、`src/dsh/plugins/task-file-scope.ts`、`src/task/config.ts`、`src/task/result-protocol.ts`、`src/task-api/profiles.ts`；上述三个测试文件及 `tests/profile-contract.mjs`；`README.md`、`docs/TODO.md`、`docs/task-protocol.md`、`docs/2026-11-diagent-dsh-architecture.md`、`docs/2026-11-task-runtime-compatibility.md`。
 
@@ -203,16 +211,16 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
   2026-12-02 本地证据（Windows / Node **24.22.1**）：POSIX bind 翻译先失败再通过；越界路径 6 项先报告缺少异常，再通过；目录和单文件命名卷参数先失败再通过；非法映射与输入校验先出现 39 个失败，再全部通过；真实 server CLI 的两组冲突先超时未拒绝，再在监听前退出。新增挂载文件 **57/57 通过**；独立依赖闭包 smoke **1/1 通过**，仅复制 task-api、bearer-token、task/config 和 yaml 并阻止从外部补依赖，未引入 DSH 运行依赖。
 
-  `npm.cmd run build` 零 TypeScript 错误；最终 `npm.cmd run test:task-api` **319 项，318 通过、1 项 Unix 权限测试平台跳过、0 失败、0 取消**（`.cache/control-container-api-final.log`）。代码评审发现 SSE fixture 缺少 `.cache` 初始化，已在干净 cwd 复现 ENOENT，补齐后该文件 **66/66 通过**（`.cache/control-cold-red.log`、`.cache/control-cold-green.log`）。HLD 评审发现 Windows Compose 客户端与 Linux daemon 来源不能共用盘符路径，已分离 `DIAGENT_CONTROL_PROFILES_PATH` 与 `DIAGENT_TASK_HOST_PROFILES_DIR` 并修正文档。
+  `npm.cmd run build` 零 TypeScript 错误；最终 `npm.cmd run test:task-api` **319 项，318 通过、1 项 Unix 权限测试平台跳过、0 失败、0 取消**。代码评审发现 SSE fixture 缺少 `.cache` 初始化，已在干净 cwd 复现 ENOENT，补齐后该文件 **66/66 通过**。HLD 评审发现 Windows Compose 客户端与 Linux daemon 来源不能共用盘符路径，已分离 `DIAGENT_CONTROL_PROFILES_PATH` 与 `DIAGENT_TASK_HOST_PROFILES_DIR` 并修正文档。
 
   两路最终独立评审均通过，各自复跑新增文件 **58/58 通过**，无剩余实现阻塞。实际调用者为 server 环境装配、TaskJobs 的提交/恢复与 Docker 参数边界；TaskMountMapping 只保存部署数据，四个挂载复用同一套校验与生成逻辑，不增加 Strategy、Repository 或注册表。编译产物与隔离 smoke 确认 trace 类型导入已擦除，运行时仅依赖 yaml。YAML 解析、原 task/service Compose 配置逐字段一致、实际卷名与三目标 CI 清单检查通过；`git diff --check` 和全仓调试输出/会话代号扫描通过。未执行 Docker 构建、容器部署、CI、提交或推送；本轮未重跑历史 `test:task` / `npm test` 超时项。
 
 - [x] 已实现部署模型池、私有 profile 策略、每任务 broker、协议目录、资源隔离、并发限制、健康检查和重启回收。Windows Node 24 本地构建及接口回归通过，代码/HLD 独立评审通过。停止失败的孤儿继续占槽并扫描重试，凭据不落任务磁盘；沿用 TaskDocker、TaskJobs 与 brokerFactory 边界，无额外注册表或存储抽象。
 
-- [x] 已实现二进制 multipart 流式上传、profile 约束的请求覆盖、全会话树 Trace 与可选 Token、可续传 SSE、轨迹下载和幂等取消。Windows Node 24 的历史全量验收 **414 项，395 通过、19 平台跳过、0 失败、0 取消**（`.cache/control-plane-stage-full.log`）；代码/HLD 评审及末轮游标、取消竞争与继承 Token 策略复核通过。当前接口回归证据见上方最新记录。
+- [x] 已实现二进制 multipart 流式上传、profile 约束的请求覆盖、全会话树 Trace 与可选 Token、可续传 SSE、轨迹下载和幂等取消。Windows Node 24 的历史全量验收 **414 项，395 通过、19 平台跳过、0 失败、0 取消**；代码/HLD 评审及末轮游标、取消竞争与继承 Token 策略复核通过。当前接口回归证据见上方最新记录。
 
 - [x] 已实现私有 Webhook、耐久幂等账本与显式授权的检查点暂停/恢复。新增宿主工具/恢复测试 **107/107 通过**，代码/HLD 独立评审通过；覆盖跨段 usage、账本重开、未知变更保护、超时/取消、凭据、重定向拒绝和镜像校验。broker 关闭等待 handler 与账本收尾，恢复新段重置流文件。当前接口回归包含这些用例。
 
-- [ ] 历史全量本地验收的未解项：既有 `tests/dsh-task.test.mjs:431` 综合用例触及 120 秒上限。此前 `npm.cmd run test:task` 为 **371 项，363 通过、7 跳过、1 取消**，`npm.cmd test` 为 **521 项，501 通过、19 跳过、1 取消**，均 0 失败但退出码 1；不能记为全绿。日志为 `.cache/host-resume-task-final.log`、`.cache/host-resume-full-final.log`。该用例直接运行 task/main，不经过控制平面；原因尚未定位，未改测试时限。
+- [ ] 历史全量本地验收的未解项：既有 `tests/dsh-task.test.mjs:431` 综合用例触及 120 秒上限。此前 `npm.cmd run test:task` 为 **371 项，363 通过、7 跳过、1 取消**，`npm.cmd test` 为 **521 项，501 通过、19 跳过、1 取消**，均 0 失败但退出码 1；不能记为全绿。该用例直接运行 task/main，不经过控制平面；原因尚未定位，未改测试时限。
 
 - [ ] 操作者验收真实 Linux Docker 与 Windows Docker Desktop：构建 control/task-base，验证单文件 volume-subpath、原生 AF_UNIX socket 和断网任务推理、Windows profile bind/命名卷、MCP 网络、资源限制、上传字节、SSE 两种视图、下载、取消 stop/rm、暂停/恢复及重启回收。CI 在独立 control 镜像内运行控制平面测试并检查 Docker CLI，task 镜像运行 SDK Trace 回归；发布 task/service/control 三张镜像后记录 digest。本文本地检查不替代这些实测。

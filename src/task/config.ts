@@ -33,13 +33,15 @@ export interface TaskConfig {
   prompt: string;
   systemPrompt: string;
   workspace: string;
+  protocolDir?: string;
   outputDir: string;
   resultFile: string;
   logFile: string;
   stepLimit: number;
   onStepLimit?: 'fail' | 'pause';
   compaction?: { auto?: boolean; thresholdRatio?: number; headroomTokens?: number };
-  loopGuard?: { enabled?: boolean; warnThreshold?: number; blockThreshold?: number };
+  loopGuard?: { enabled?: boolean; warnThreshold?: number; blockThreshold?: number; maxConsecutiveDenies?: number };
+  shellGuard?: { enabled?: boolean };
   maxToolRounds?: number;
   maxParallelToolCalls?: number;
   temperature?: number;
@@ -195,8 +197,9 @@ function parseCompaction(value: unknown): TaskConfig['compaction'] {
 function parseLoopGuard(value: unknown): TaskConfig['loopGuard'] {
   if (value === undefined) return undefined;
   const row = object(value, 'task.loop_guard');
-  const { enabled, warn_threshold: warnThreshold, block_threshold: blockThreshold } = row;
-  if (Object.keys(row).some(key => !['enabled', 'warn_threshold', 'block_threshold'].includes(key))) {
+  const { enabled, warn_threshold: warnThreshold, block_threshold: blockThreshold,
+    max_consecutive_denies: maxConsecutiveDenies } = row;
+  if (Object.keys(row).some(key => !['enabled', 'warn_threshold', 'block_threshold', 'max_consecutive_denies'].includes(key))) {
     throw new TaskConfigError('task.loop_guard contains unsupported fields');
   }
   if (enabled !== undefined && typeof enabled !== 'boolean') {
@@ -213,7 +216,20 @@ function parseLoopGuard(value: unknown): TaskConfig['loopGuard'] {
   if ((warnThreshold ?? 3) >= (blockThreshold ?? 5)) {
     throw new TaskConfigError('task.loop_guard.warn_threshold must be less than block_threshold');
   }
-  return { enabled, warnThreshold, blockThreshold };
+  if (maxConsecutiveDenies !== undefined && (typeof maxConsecutiveDenies !== 'number'
+      || !Number.isSafeInteger(maxConsecutiveDenies) || maxConsecutiveDenies < 1 || maxConsecutiveDenies > 128)) {
+    throw new TaskConfigError('task.loop_guard.max_consecutive_denies must be an integer between 1 and 128');
+  }
+  return { enabled, warnThreshold, blockThreshold, maxConsecutiveDenies };
+}
+
+function parseShellGuard(value: unknown): TaskConfig['shellGuard'] {
+  if (value === undefined) return undefined;
+  const row = object(value, 'task.shell_guard');
+  if (Object.keys(row).some(key => key !== 'enabled') || (row.enabled !== undefined && typeof row.enabled !== 'boolean')) {
+    throw new TaskConfigError('task.shell_guard only accepts a boolean enabled field');
+  }
+  return { enabled: row.enabled as boolean | undefined };
 }
 
 function stringList(value: unknown, field: string): string[] {
@@ -434,6 +450,7 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
   }
   const outputDir = env.OUTPUT_DIR ? resolve(env.OUTPUT_DIR)
     : task.output_dir ? resolve(workspace, requiredText(task.output_dir, 'task.output_dir'))
+    : env.DIAGENT_TASK_PROTOCOL_DIR && isAbsolute(env.DIAGENT_TASK_PROTOCOL_DIR) ? resolve(env.DIAGENT_TASK_PROTOCOL_DIR)
     : process.cwd();
   const resultFile = fileName(output.result_file, 'task.output.result_file', 'task_result.txt');
   const logFile = fileName(output.log_file, 'task.output.log_file', 'task.log');
@@ -446,6 +463,8 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
     systemPrompt: text(task.system_prompt || app.AGENT_SYSTEM_PROMPT || env.AGENT_SYSTEM_PROMPT,
       'task.system_prompt', '你是用户的助理。按用户给定的任务完成工作，并清楚说明结果。'),
     workspace,
+    protocolDir: env.DIAGENT_TASK_PROTOCOL_DIR && isAbsolute(env.DIAGENT_TASK_PROTOCOL_DIR)
+      ? resolve(env.DIAGENT_TASK_PROTOCOL_DIR) : undefined,
     outputDir,
     resultFile,
     logFile,
@@ -453,6 +472,7 @@ export async function loadTaskConfig(env: NodeJS.ProcessEnv): Promise<TaskConfig
     onStepLimit,
     compaction: parseCompaction(task.compaction),
     loopGuard: parseLoopGuard(task.loop_guard),
+    shellGuard: parseShellGuard(task.shell_guard),
     maxToolRounds: task.max_tool_rounds == null
       ? undefined : positiveInteger(task.max_tool_rounds, 'task.max_tool_rounds'),
     maxParallelToolCalls,

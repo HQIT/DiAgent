@@ -63,7 +63,8 @@ node --test tests/task-protocol-schema.test.mjs
 | `task.recursion_limit` | Task 步数上限，默认 200；在超额模型请求前停止，不注入倒计时或收尾提示 |
 | `task.on_step_limit` | 可选 `fail` / `pause`，显式值优先于 `DIAGENT_TASK_PAUSE_ON_LIMIT`；`fail` 与恢复会话不兼容，`pause` 仍须满足检查点安全约束 |
 | `task.compaction` | 可选 `auto`、`threshold_ratio`（0.1–0.98）、`headroom_tokens`（非负安全整数）；模型窗口缩放及 DSH 约束见 [README](../README.md#typescript--dsh-一次性任务试点) |
-| `task.loop_guard` | 默认启用通用连续重复/错误/双循环保护；可配置 `enabled`、`warn_threshold`、`block_threshold`，阈值及检测边界见 [README](../README.md#typescript--dsh-一次性任务试点) |
+| `task.loop_guard` | 默认启用通用连续重复/错误/双循环保护；可配置 `enabled`、`warn_threshold`、`block_threshold` 和 `max_consecutive_denies`（整数 1–128，默认 6），见 [README](../README.md#typescript--dsh-一次性任务试点) |
+| `task.shell_guard` | 可选对象，仅接受布尔 `enabled`；有 Shell 时默认启用通用删除 gate，`false` 关闭 |
 
 ## 环境变量
 
@@ -80,6 +81,12 @@ node --test tests/task-protocol-schema.test.mjs
 | `DIAGENT_TASK_PAUSE_ON_LIMIT` | 未配置 `task.on_step_limit` 时，`true` 表示步数耗尽返回 `paused` |
 | `DIAGENT_TASK_RESUME_SESSION` | 续跑时复用原 DSH 会话 UUID |
 | `DIAGENT_ENABLE_DIOS_EVENTS` | 显式 `true` / `false` 优先；省略时，设置了 `DIAGENT_TASK_PROTOCOL_DIR` 或 `DIAGENT_TASK_MODEL_SOCKET` 则默认关闭，否则默认开启以兼容旧 DiOS 任务；其他值拒绝 |
+
+输出根按 `OUTPUT_DIR` → `task.output_dir`（相对工作区）→ 绝对路径 `DIAGENT_TASK_PROTOCOL_DIR` → 当前进程目录的顺序选择。协议模式要求输出根为工作区严格子目录，或等于/位于协议目录内；越过两者均为 `invalid_config`。每次协议运行的文本副本位于 `<outputDir>/run-task/`。协议目录部署在工作区外时，在 Linux bwrap Shell 内只读，不向模型追加该目录的写产物提示；交付物仍需写到工作区。显式工作区输出保持原有产物回收行为。
+
+Shell gate 只检查顶层直接 `rm` 调用的确定性路径，保护工作区根、授权技能/只读根和协议目录；不增加挂载权限。相对目标按有效 cwd 解析，跟踪简单字面量 `cd` / `builtin cd`；管道中的 cd 不影响父 cwd，后台列表使用局部 cwd。该跟踪不模拟任意条件分支或 cd 的实际执行结果；OR 路径超过 16 个候选时保守拒绝删除。`.`、`*`、`./*` 和 PWD 目标按当前目录检查，`..` / `../*` 按父目录检查，含尾斜线变体；临时子目录中的清理可放行，递归删除 `/` 或 `/*` 始终拒绝。
+
+`max_consecutive_denies` 按 Agent 统计连续有循环守卫拒绝且没有非拒绝工具进展的步骤。同一步多个拒绝只计一次，任一未被循环守卫拒绝的顶层工具完成都会重置计数，与并发完成顺序无关；嵌套委派不重置。连续无进展拒绝步骤达到阈值后，在下一次模型请求前失败，检查点模式也返回 `loop_detected`，不暂停。
 
 `DIAGENT_TASK_MODEL_SOCKET` 与 `DIAGENT_TASK_MODEL_REFRESH_PATH` 至少设置一个，才能启用 `shell`、文件工具和宿主工具。只有 refresh 时沿用 HTTP 模型桥；只有 socket 时由 DiAgent 父进程以 root 转发到 broker 子进程。内置 WASM `office` 工具已退场，配置会被拒绝；原生 LibreOffice 业务镜像通过独立的 Skills、Shell 与文件授权提供 Office 能力。
 
@@ -118,7 +125,7 @@ node --test tests/task-protocol-schema.test.mjs
 | `status` | `completed` / `paused` / `failed` |
 | `error_code` | 稳定失败码；完成和暂停时省略 |
 | `error` | `error_code` 的 v1 兼容副本 |
-| `artifacts` | `output/run-task` 下递归收集的工作区相对路径（深度 ≤ 4，最多 1000 个文件） |
+| `artifacts` | 工作区内运行目录下递归收集的工作区相对路径（深度 ≤ 4，最多 1000 个文件）；运行目录在工作区外或已被删除时为 `[]` |
 | `steps` | 本段执行的模型步数 |
 | `checkpoint_ref` | 暂停时可恢复的 DSH 会话 UUID |
 
@@ -127,12 +134,15 @@ node --test tests/task-protocol-schema.test.mjs
 | 代码 | 含义 |
 | --- | --- |
 | `step_limit` | 达到任务步数上限 |
+| `loop_detected` | 连续有循环守卫拒绝且无非拒绝工具进展的步骤达到阈值，在下一次模型请求前熔断 |
 | `timeout` | 整段执行超时 |
 | `interrupted` | 收到 SIGINT/SIGTERM |
 | `invalid_config` | 任务配置无效 |
 | `engine_error` | DSH 执行失败 |
 
 配置在 `TaskResultProtocol` 建立前失败时，DiAgent 仍会向 `DIAGENT_TASK_PROTOCOL_DIR/result.json` 写入 `invalid_config`。
+
+收尾会重建被任务删除的运行目录。日志/结果文本副本写入失败仅输出诊断，仍以真实执行状态和已观察步数写入协议终态；收集产物时忽略已删除的目录。
 
 ### 退出码
 

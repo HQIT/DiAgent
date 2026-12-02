@@ -47,8 +47,8 @@ export class TaskResultProtocol {
       throw new TaskConfigError('Task protocol directory must be an absolute path');
     }
     const output = relative(config.workspace, config.outputDir);
-    if (!output || output === '..' || output.startsWith('..' + sep) || isAbsolute(output)) {
-      throw new TaskConfigError('Task protocol output must be within its workspace');
+    if ((!output || !within(config.workspace, config.outputDir)) && !within(directory, config.outputDir)) {
+      throw new TaskConfigError('Task protocol output must be within its workspace or protocol directory');
     }
     if ((canPause && (!config.toolIds || config.toolIds.some(tool => !localTools.has(tool))
         || config.subagents.length || config.mcpConfigPath || config.isDiosEventPublishingEnabled))
@@ -115,7 +115,7 @@ export class TaskResultProtocol {
 
   async finish(status: TaskStatus, config: TaskConfig, summary = '', errorCode?: string): Promise<void> {
     const artifacts: string[] = [];
-    if (status === 'completed') {
+    if (status === 'completed' && within(this.workspace, this.runDirectory)) {
       await collectArtifacts(
         this.runDirectory, this.workspace, new Set([config.logFile, config.resultFile]), artifacts,
       );
@@ -147,7 +147,14 @@ async function collectArtifacts(
   directory: string, workspace: string, excluded: Set<string>, artifacts: string[], depth = 0,
 ): Promise<void> {
   if (artifacts.length >= 1000 || depth > 4) return;
-  for (const row of await readdir(directory, { withFileTypes: true })) {
+  let rows;
+  try {
+    rows = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  for (const row of rows) {
     if (artifacts.length >= 1000) return;
     if (row.isSymbolicLink()) continue;
     const path = join(directory, row.name);
@@ -158,6 +165,11 @@ async function collectArtifacts(
     }
   }
   artifacts.sort();
+}
+
+function within(root: string, path: string): boolean {
+  const child = relative(root, path);
+  return child !== '..' && !child.startsWith('..' + sep) && !isAbsolute(child);
 }
 
 async function writeResultFile(directory: string, result: object): Promise<void> {
