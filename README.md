@@ -1,10 +1,52 @@
 # DiAgent
 
-DiAgent 在 Docker 容器中运行智能体任务。本分支使用 TypeScript 和 DSH 实现一次性任务与常驻服务，迁移进度见 [v0.1 待办](docs/TODO.md)。
+DiAgent 在隔离的 Docker 容器中运行基于 TypeScript + DeepSeek Harness（DSH）的智能体执行引擎，提供三张职责清晰的分层镜像与标准 HTTP/SSE 接口，供多套下游业务系统复用。迁移与验收进度见 [v0.1 待办](docs/TODO.md)。
 
-下一阶段的共享执行、插件清单和两套默认配置见 [架构设计](docs/2026-11-diagent-dsh-architecture.md#基础与两种默认配置)。
+## 外部项目如何接入（场景选型）
 
-任务与常驻 DSH 镜像的版本发布、部署选择和回滚见 [镜像发布与 Reviewer 验收](docs/2026-11-reviewer-cutover.md)；独立 `control` 镜像的部署与验证见 [控制平面](docs/control-plane.md)。
+### 1. 三张核心镜像
+
+| 镜像目标（`docker/agent-task-dsh/Dockerfile`） | Compose 服务 | 职责 | 依赖特征 |
+| --- | --- | --- | --- |
+| `control` | `agent-control` | **零接入包任务控制平面**（HTTP + SSE 调度、模型代理、轨迹流、宿主工具 Webhook、断点续跑） | 轻量（Node 24 + `yaml` + 静态 Docker CLI，**不含 DSH / Python / bubblewrap**） |
+| `task-base`（别名 `office-task`） | `agent-task` | **纯净一次性任务执行底座**（最小内核 + 按授权按需加载 Files / Shell / Skills / Subagents） | 裁剪了内置 WASM Office、桌面/遥测与重型字体，默认 `--network none` 断网沙箱 |
+| `service` | `agent-service` | **常驻在线对话服务**（OpenAI 兼容 `POST /v1/chat/completions` + SSE） | 与 `task-base` 共用已裁剪的最小运行层 |
+
+### 2. 按场景选择接入方式
+
+| 业务场景 | 推荐接入模式 | 调用方依赖 | 权威文档 |
+| --- | --- | --- | --- |
+| **绝大多数外部项目 / 任意语言后端（Python / Go / Java / TS）调用后台沙箱长任务**（代码、数据分析、文档生成、深度检索、带文件输入/产物输出） | **零接入包控制平面（推荐）**：部署 `agent-control` + `task-base`，业务方仅调 HTTP + SSE | **零 SDK、零 Docker 权限**，仅需 Bearer Token 与 HTTP 客户端 | [控制平面权威文档](docs/control-plane.md)（唯一事实源） |
+| **Web Chat / 在线多轮对话**（同步流式回答 + 可选 `shell`/`skill`/`mcp` 工具） | **常驻对话服务**：部署 `agent-service`，按 OpenAI 兼容格式调用 `POST /v1/chat/completions` | 标准 OpenAI HTTP/SSE 客户端 | [TypeScript / DSH 常驻服务试点](#typescript--dsh-常驻服务试点) |
+| **平台级自研容器调度器**（如 DiOS，需自行管理容器生命周期、事件审批流、租户配额与模型网关） | **直连执行底座**：调度方直接启动 `task-base` 容器并挂载 `DIAGENT_TASK_PROTOCOL_DIR` 与 `AF_UNIX` 模型桥 | 宿主机 Docker 调度权 + 模型代理 | [Task 协议](docs/task-protocol.md) · [运行时兼容性](docs/2026-11-task-runtime-compatibility.md) |
+
+### 3. 外部项目接入控制平面的 4 个步骤
+
+1. **配置模型池与 Profile**：在宿主机准备 `models.yaml`（模型凭据通过 `api_key_env` 注入控制平面内存，绝不进容器）和 `profiles/<name>/agent-task.json`（公开提示词/Skills/工具白名单）+ 同级 `profiles/<name>.control.json`（私有镜像、资源上限、模型白名单、Trace 策略与可选 `host_tools` Webhook）。
+2. **启动控制平面**：执行 `docker compose build agent-control agent-task && docker compose up -d agent-control`，访问 `GET http://127.0.0.1:8001/health` 确认就绪（Linux 与 Windows Docker Desktop 均原生支持 `AF_UNIX` 断网沙箱）。
+3. **提交任务并消费实时进度 / Trace**：
+   - `POST /v1/tasks` 支持 `application/json`（文本文件）或 `multipart/form-data`（二进制文件流式上传，默认上限 100 MiB），可在 Profile 上限内按次收窄 `tool_ids`、预算或切换 `trace_level`（`off`/`standard`/`full`）与 `trace_stream_tokens`（步骤级 + 可选 Token 级流式增量）。
+   - 订阅 `GET /v1/tasks/{id}/events?view=progress|trace`（SSE，支持 `Last-Event-ID` 断线续订）或拉取 `GET /v1/tasks/{id}/trace` 事后回放；需要中止时调用幂等 `DELETE /v1/tasks/{id}`。
+4. **回收结果与产物**：轮询或等待终态后读取 `GET /v1/tasks/{id}`（含 `steps`、`summary`、`error_code`、`usage`），经 `GET /v1/tasks/{id}/artifacts` 与 `/artifacts/{path}` 下载产物文件。
+
+> 完整接口字段、错误码、Webhook 幂等账本、断点续跑与部署细节统一以 [docs/control-plane.md](docs/control-plane.md) 为准。
+
+### 4. 扩展下游专项镜像（如 Office / 科研 / 浏览器）
+
+公共 `task-base` 刻意保持最小纯净底座（内置 WASM Office 已退场）。需要原生 LibreOffice、字体或专属工具链的业务，在下游仓库基于 `task-base` 分层派生即可：
+
+```dockerfile
+FROM <registry>/agent-task:<tag>
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libreoffice fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+构建后无需修改控制平面代码，只需在对应业务的 `profiles/<name>.control.json` 中设置 `"image": "<你的专项镜像>"`，同一套 `agent-control` 即可同时调度通用 `task-base` 与多个专项业务镜像。
+
+---
+
+其它架构与发布参考：[架构设计](docs/2026-11-diagent-dsh-architecture.md#基础与两种默认配置) · [镜像发布与 Reviewer 验收](docs/2026-11-reviewer-cutover.md)。
 
 ## Task 结果协议
 

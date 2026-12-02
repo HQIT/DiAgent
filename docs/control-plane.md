@@ -195,6 +195,56 @@ curl -fsS -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
   "$API/v1/tasks/$JOB/artifacts/$ARTIFACT_PATH" -o .cache/control-demo/result.bin
 ```
 
+### 外部业务后端最小接入示例（零 SDK）
+
+任意语言后端（Python / Go / Java / Node）均只需标准 HTTP 客户端，无需安装 DSH SDK 或挂载 Docker socket。以 Python（标准库或 `httpx`）接入为例：
+
+```python
+import json, urllib.parse, httpx
+
+API = "http://127.0.0.1:8001"
+HEADERS = {"Authorization": "Bearer <DIAGENT_TASK_API_TOKEN>"}
+
+with httpx.Client(base_url=API, headers=HEADERS, timeout=None) as client:
+    # 1. 提交任务（二进制文件走 multipart，纯文本可直接用 json=...）
+    payload = {
+        "profile": "reviewer",
+        "prompt": "分析 report.pdf 并把结论写入 report_summary.md",
+        "trace_level": "standard",
+        "trace_stream_tokens": True,  # 需要实时打字机增量时开启；仅看步骤/工具进度时可设为 False
+    }
+    with open("report.pdf", "rb") as f:
+        resp = client.post(
+            "/v1/tasks",
+            data={"payload": json.dumps(payload, ensure_ascii=False)},
+            files={"file": ("report.pdf", f, "application/pdf")},
+        )
+    resp.raise_for_status()
+    task_id = resp.json()["id"]
+
+    # 2. 实时订阅全树执行轨迹 SSE（支持 Last-Event-ID 断线续订）
+    with client.stream("GET", f"/v1/tasks/{task_id}/events", params={"view": "trace"}) as stream:
+        stream.raise_for_status()
+        for line in stream.iter_lines():
+            if line.startswith("data: "):
+                event = json.loads(line[6:])
+                print(event.get("seq"), event.get("type"))
+
+    # 3. 获取终态摘要、Token 用量与产物清单
+    record = client.get(f"/v1/tasks/{task_id}").json()
+    artifacts = client.get(f"/v1/tasks/{task_id}/artifacts").json()["artifacts"]
+    for item in artifacts:
+        encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in item["path"].split("/"))
+        content = client.get(f"/v1/tasks/{task_id}/artifacts/{encoded}").content
+```
+
+生产接入要点：
+
+- **网络安全**：控制平面默认绑定 `127.0.0.1:8001`；跨主机调用须在前端部署 TLS 反向代理，并注意 API Token 仅作部署级鉴权，不提供多租户隔离。
+- **多业务与专项镜像**：按业务场景在 `profiles/` 下拆分不同 Profile；需要原生 LibreOffice、专用 Python/字体环境时，基于 `task-base` 构建下游镜像并在 `<profile>.control.json` 中通过 `"image"` 指定即可并行调度。
+- **按需启用高级能力**：`trace_stream_tokens`（Token 级流式）、`host_tools`（业务 Webhook 回调）与 `pause_on_limit`（断点续跑）均为显式开关，普通离线任务保持默认关闭即可获得最低开销。
+- **历史清理**：控制平面不自动删除已完成任务的 `<root>/<id>/` 目录，业务方下载完产物与轨迹后应由运维策略定期清理过期目录。
+
 ## HTTP 接口
 
 除健康检查外，请求均需 `Authorization: Bearer <DIAGENT_TASK_API_TOKEN>`。错误响应为 `{"detail":"说明"}`，响应不缓存。
