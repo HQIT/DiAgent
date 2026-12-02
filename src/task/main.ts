@@ -57,7 +57,8 @@ async function main(): Promise<void> {
     await writeFile(resultPath, '任务执行失败：' + message + '\n', 'utf8');
     const code = signal.aborted
       ? signal.reason instanceof Error && signal.reason.name === 'TimeoutError' ? 'timeout' : 'interrupted'
-      : detail === 'Task exceeded its configured step limit' ? 'step_limit' : 'engine_error';
+      : detail === 'Task exceeded its configured step limit'
+        || (error instanceof DshTurnError && error.code === 'DIAGENT_STEP_LIMIT') ? 'step_limit' : 'engine_error';
     await protocol?.finish('failed', config, '', code);
     console.error('[error] ' + message);
     process.exitCode = error instanceof TaskConfigError ? 2 : 1;

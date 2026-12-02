@@ -56,6 +56,7 @@ test('an external scheduler submits one job, resumes polling after restart and d
   const workerConfig = JSON.parse(await readFile(started.config, 'utf8'));
   assert.deepEqual(workerConfig.task, {
     workspace: '/workspace', task: 'Read draft.txt', mcp_config_path: '/profile/mcp.json', skills_dir: '/profile/skills',
+    recursion_limit: 100, on_step_limit: 'fail',
   });
   assert.equal(workerConfig.models.default_model, 'fixture');
   const output = join(started.workspace, 'output', 'run-fixture');

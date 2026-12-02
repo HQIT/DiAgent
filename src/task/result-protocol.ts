@@ -35,7 +35,8 @@ export class TaskResultProtocol {
     const settings = traceSettings(env);
     const directory = env.DIAGENT_TASK_PROTOCOL_DIR;
     const resume = env.DIAGENT_TASK_RESUME_SESSION;
-    const canPause = env.DIAGENT_TASK_PAUSE_ON_LIMIT === 'true';
+    const canPause = config.onStepLimit === undefined
+      ? env.DIAGENT_TASK_PAUSE_ON_LIMIT === 'true' : config.onStepLimit === 'pause';
     const localTools = new Set([...taskWorkspaceTools, 'skill']);
     if (env.DIAGENT_TASK_HOST_TOOL_BRIDGE === 'true'
         && (config.managedModelSocket || config.managedModelRefresh)) {
@@ -92,6 +93,8 @@ export class TaskResultProtocol {
         tool, skill, call_id: toolCallId.test(event.data.callId) ? event.data.callId : undefined,
       });
     } else if (event.type === 'tool/result') {
+      // 历史结果的压缩替换不代表一次新的工具执行。
+      if (event.surfaceOp && event.surfaceOp !== 'append') return;
       const id = event.data.message.toolCallId;
       await this.writeEvent('tool_finished', {
         success: !event.data.message.isError, call_id: toolCallId.test(id) ? id : undefined,

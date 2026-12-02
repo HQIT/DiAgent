@@ -285,7 +285,7 @@ export async function loadTaskProfile(profile: string, prompt: string, options: 
   return {
     ...trace, modelSource, pauseOnLimit, hostTools, upstreamModel, usesBroker: !!upstreamModel, image: control.image, resources: { ...control.resources, ...(options.overrides?.timeout_ms === undefined ? {} : { timeout_ms: options.overrides.timeout_ms }) }, hasMcpServers: network.enabled,
     taskConfig: { models, task: {
-      ...task, task: prompt, workspace: '/workspace',
+      ...task, task: prompt, workspace: '/workspace', on_step_limit: pauseOnLimit ? 'pause' : 'fail',
       ...(hostTools.length ? { host_tools: hostTools.map(({ name, description, parameters }) => ({ name, description, parameters })) } : {}),
       ...(task.model === undefined ? {} : { model: alias }),
       skills_dir: '/profile/' + skills,
@@ -317,7 +317,7 @@ function applyOverrides(task: Record<string, unknown>, control: ProfileControl, 
     if (request[key] !== undefined) {
       if (request[key]! > cap) denied(key);
       task[key] = request[key];
-    } else if (cap !== Infinity && (configured !== undefined || policy !== undefined)) task[key] = cap;
+    } else if (cap !== Infinity) task[key] = cap;
   }
   const timeoutCap = control.resources?.timeout_ms ?? defaultTimeoutMs ?? 1_800_000;
   if (request.timeout_ms !== undefined && request.timeout_ms > timeoutCap) denied('timeout_ms');

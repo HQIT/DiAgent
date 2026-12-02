@@ -31,6 +31,21 @@ async function fixture(run, extra = {}, policy = {}, task = {}) {
   finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await controller.close(); await rm(dir, { recursive: true, force: true }); }
 }
 
+test('default HTTP task budget remains 100 when the executor default increases', () => fixture(async ({ submit, launches }) => {
+  assert.equal((await submit()).status, 202);
+  const config = JSON.parse(await readFile(launches[0].config, 'utf8'));
+  assert.equal(config.task.recursion_limit, 100);
+}));
+
+test('HTTP task without pause opt-in uses fail even when the public template requests pause', () => fixture(async ({ submit, launches }) => {
+  const response = await submit();
+  assert.equal(response.status, 202);
+  assert.equal((await response.json()).pause_on_limit, undefined);
+  const config = JSON.parse(await readFile(launches[0].config, 'utf8'));
+  assert.equal(config.task.on_step_limit, 'fail');
+  assert.equal(launches[0].pauseOnLimit, false);
+}, {}, {}, { on_step_limit: 'pause' }));
+
 test('request can narrow profile tools and budgets and persists trace defaults', () => fixture(async ({ submit, launches }) => {
   const response = await submit({ tool_ids: [], recursion_limit: 3, max_tool_rounds: 2, timeout_ms: 1000 });
   assert.equal(response.status, 202);

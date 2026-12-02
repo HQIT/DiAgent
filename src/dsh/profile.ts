@@ -17,6 +17,7 @@ const sharedDisabled = [
 
 interface ProfileSettings {
   model: TaskConfig['model'];
+  compaction?: TaskConfig['compaction'];
   personaPrefix: string;
   skillRoots: readonly string[];
   hasShell: boolean;
@@ -56,7 +57,20 @@ async function writeProfile(
 ): Promise<string> {
   const { model, personaPrefix, skillRoots, hasShell } = settings;
   const modelRow = modelProfileRow(model);
+  const thresholdRatio = settings.compaction?.thresholdRatio ?? 0.85;
+  const headroomTokens = settings.compaction?.headroomTokens ?? (model.contextWindow === undefined
+    ? undefined : Math.min(65536, Math.floor(model.contextWindow * 0.12)));
   const sharedRows = [
+    // 默认延后到 85% 压力再压缩；预留窗口的 12%，并保留大窗口的 64K 上限。
+    ...(model.contextWindow === undefined && settings.compaction === undefined ? [] : [{
+      id: 'compaction-basic', config: {
+        thresholdRatio, headroomTokens,
+        // DSH 默认以 headroom 作为摘要输出上限，并要求默认 16% 保留比例低于触发比例。
+        ...(headroomTokens === 0 ? { maxTokens: 65536 } : {}),
+        ...(thresholdRatio <= 0.16 ? { retainRatio: thresholdRatio / 2 } : {}),
+        ...(settings.compaction?.auto === undefined ? {} : { auto: settings.compaction.auto }),
+      },
+    }]),
     // Cordis 的配置补丁替换整个对象，必须保留 SDK 的空初始 Agent 列表。
     ...(settings.maxParallelToolCalls === undefined ? [] : [{ id: 'agent-loop', config: {
       agents: [], maxParallelToolCalls: settings.maxParallelToolCalls,
@@ -265,8 +279,10 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
   }
   plugins.push(localPlugin('model-request', {
     temperature: config.temperature,
-    ...(budgetMarker ? { stepLimit: config.stepLimit, budgetMarker } : {}),
+    stepLimit: config.stepLimit, limitMessage: 'Task exceeded its configured step limit',
+    ...(budgetMarker ? { budgetMarker } : {}),
   }));
+  if (config.loopGuard?.enabled !== false) plugins.push(localPlugin('loop-guard', config.loopGuard ?? {}));
   let selectedMcpTools: string[] | undefined;
   if (mcpPlugins.length > 0 && config.mcpToolNames.length > 0) {
     const serverNames = mcpPlugins.map(plugin => plugin.config.serverName);
@@ -310,6 +326,7 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
     plugins.unshift(localPlugin('publish-event'));
   }
   return writeProfile(home, 'task', {
+    compaction: config.compaction,
     model: config.model, skillRoots: namedSubagents ? [] : skillRoots, hasShell, hasNamedSubagents: Boolean(namedSubagents),
     hasLegacySubagents: config.toolIds === undefined && !namedSubagents,
     hasFiles,

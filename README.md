@@ -10,7 +10,7 @@ DiAgent 在 Docker 容器中运行智能体任务。本分支使用 TypeScript �
 
 调度器可设置 `DIAGENT_TASK_PROTOCOL_DIR`，把一次性任务的运行事件写入 `events.ndjson`，并原子发布 `result.json`。结果含协议版本、终态、步数和可选产物清单。产物路径相对于工作区。协议不影响未设置该环境变量时的原有 CLI 文本输出。字段定义、环境变量和兼容矩阵见 [Task 协议](docs/task-protocol.md) 与 [运行时兼容性说明](docs/2026-11-task-runtime-compatibility.md)。
 
-本地工具任务可以同时设置 `DIAGENT_TASK_PAUSE_ON_LIMIT=true`。达到步数上限时，Task 在下一次模型请求前停止并返回 `paused` 和 `checkpoint_ref`。调度器须保留同一协议目录及任务工作区，并确保两段不会并发执行。批准后使用原镜像和模型，在相同目录下带 `DIAGENT_TASK_RESUME_SESSION` 启动下一段。该机制从已保存的对话和工具结果继续处理，外部进程不属于检查点范围。
+本地工具任务可通过 `task.on_step_limit: "pause"` 或 `DIAGENT_TASK_PAUSE_ON_LIMIT=true` 启用检查点。仍需 `DIAGENT_TASK_PROTOCOL_DIR`、工作区内的输出目录及本地工具授权；普通 MCP、事件提交和具名子 Agent 不支持该暂停路径。达到步数上限时，Task 在下一次模型请求前停止并返回 `paused` 和 `checkpoint_ref`。调度器须保留同一协议目录及任务工作区，并确保两段不会并发执行。批准后使用原镜像和模型，在相同目录下带 `DIAGENT_TASK_RESUME_SESSION` 启动下一段。该机制从已保存的对话和工具结果继续处理，外部进程不属于检查点范围。显式 `task.on_step_limit: "fail"` 优先于环境变量，超限返回 `failed / step_limit`，与恢复会话同时配置时报配置错误；省略该字段保留原环境变量行为。
 
 受管任务可显式设置 `DIAGENT_TASK_HOST_TOOL_BRIDGE=true`，通过 `task.host_tools` 声明具名业务工具的 `name`、`description` 和原始参数 JSON Schema `parameters`，并在 `task.tool_selection.tool_ids` 中逐项批准。该入口要求受管模型入口（Unix socket 或刷新路径）和回环地址的任务代理。原生插件通过代理的 `POST /tools/call` 转发真实 `call_id`、`tool`、`arguments`，传递取消信号，不自动重试业务调用。模型及外部服务凭据由隔离代理或宿主保管，不写入工具 schema。
 
@@ -97,6 +97,8 @@ Task profile 关闭桌面展示和文件引用提示，不注入 Harness 身份�
 
 可选的 `models.models.<模型别名>.max_tokens` 为正安全整数，用于模型最大输出和 DSH 压缩时的完成 Token 预留。省略时保留 SDK 默认行为。受管模型桥接受最多 16 MiB 文本请求或 32 MiB 图片路由请求；宿主工具调用上限仍为 256 KiB。
 
+配置了模型 `context_length` 或 `task.compaction` 时，`compaction-basic` 使用 `thresholdRatio: 0.85`，默认 headroom 为窗口的 12% 向下取整、最多 65536 tokens。128000 窗口对应 15360 headroom，比例触发点为 108800 tokens；DSH 还会扣除模型完成 Token 预留，因此实际压力点可能更低。`task.compaction` 可单独覆盖 `auto`（布尔）、`threshold_ratio`（0.1–0.98）及 `headroom_tokens`（非负安全整数，允许 0）。无窗口时，未显式指定的 headroom 沿用 SDK 默认值；两个配置都省略时不修改压缩插件。零 headroom 时单独保留正数摘要输出上限，低阈值时缩小保留比例，以满足 DSH 初始化约束。压缩替换历史工具结果不再登记为新的 `tool_finished`。
+
 Task 与 Chat 共用最小 DSH 内核，关闭桌面提示、遥测、内置 WASM Office、Web/PTC/团队/目标及外部账号插件，`system-prompt` 显式关闭 harness 身份前缀。文件、Shell、Skills 和子 Agent 插件仅在相应授权存在时加载。Task 合并主 Agent 与具名子 Agent 的文件及 Skills 需求；具名子 Agent 只通过 `delegate_<name>` 委托。Chat 当前只开放获准的 Shell 与 Skills，不开放文件和子 Agent 工具。省略 Task 工具名单保留文件、Skills 与泛化子 Agent 的兼容默认值；Shell 仍要求 Linux。
 
 DSH 初始化包含插件装配及首轮工具发现，等待上限为 30 秒；Task 和 Chat 各自的整体超时与取消可更早终止初始化。
@@ -126,6 +128,12 @@ DSH 初始化包含插件装配及首轮工具发现，等待上限为 30 秒；
 可选的 `task.max_tool_rounds` 为正整数。模型在同一步尝试一个或多个工具调用时，共用一个轮次额度。超额的调用会在执行前被拒绝，模型仍可根据已有结果完成回答。模型若持续尝试，任务仍受 `task.recursion_limit` 和运行超时限制。
 
 可选的 `task.max_parallel_tools` 为 1–128 的整数，限制每个 Agent 单批工具调用的并发数。省略时使用 DSH 默认值；具名子 Agent 分别遵循同一上限。
+
+Task 的 `task.recursion_limit` 缺省为 200，调用方可显式设置更紧的上限。步数限制仅保护运行循环，不注入剩余步数或收尾提示；超限在额外模型请求发出前执行失败或检查点暂停。
+
+Task 默认开启通用 `diagent-loop-guard`，每个 Agent 独立保留最近至少 16 条顶层工具执行摘要（忽略内部嵌套委派调用）。参数按 JSON 键排序、折叠连续数字；输出去首尾空白，仅对错误输出折叠数字以保留正常批处理中的编号/计数进展，工具名称保持原样。相同规范化调用和相同输出连续出现时，第三次结果附加循环告警，第五次调用前拒绝；相同错误第三次告警、第四次拒绝；交替双循环第三个完整周期告警、第四个周期的最后一次调用前拒绝。不同工具、参数或有意义的输出变化会打断相应连续模式。拒绝只阻止该工具模式，模型仍可换方法继续。
+
+可选 `task.loop_guard` 接受 `enabled`（默认 `true`）、`warn_threshold`（整数 2–127，默认 3）和 `block_threshold`（整数 3–128；普通重复默认 5，错误和双循环默认 4）。显式阈值适用于全部模式，双循环按完整周期计；告警数必须小于阻断数。只调高告警阈值时，错误和双循环的默认阻断数至少为告警数加一。窗口按阻断阈值扩展，最多 256 条哈希摘要；`{"enabled":false}` 完全关闭。检测依据已完成的结果，已并行放行的调用不会撤回。超过 8192 字符或含非文本块的结果保守重置历史，避免局部采样误判；错误输出中只含数字的变化视为同一错误。该启发式保护不替代步数、超时或工具配额。
 
 Linux 一次性任务提供旧名 `shell(command, cwd?, timeout?)`。相对工作目录以任务工作区为起点，超时单位为秒，默认 300 秒、最长 1800 秒。命令由 DSH Bash 前台执行，返回旧版的 `exit_code`、`stdout` 和 `stderr` 文本。命令使用 DSH 的非登录 Bash、权限策略、环境变量过滤和输出截尾规则。依赖登录环境或特定输出截断行为的存量调用仍须验证。
 
@@ -268,7 +276,10 @@ docker compose up --build agent-task
 | `append_output_dir_hint` | boolean | 否 | `true` | 是否向主 Agent 和子 Agent 追加产物目录提示 |
 | `max_parallel_tools` | integer | 否 | DSH 默认值 | 每个 Agent 单批工具并发上限 (1-128) |
 | `system_prompt` | string | 否 | 内置提示词 | 自定义系统提示词 |
-| `recursion_limit` | number | 否 | `100` | Agent 递归/步数上限 |
+| `recursion_limit` | number | 否 | Task `200` | Agent 递归/步数上限；Chat 默认仍为 100 |
+| `on_step_limit` | string | 否 | 环境变量行为 | Task 超限 `fail` 或 `pause`，显式值优先 |
+| `compaction` | object | 否 | 按模型窗口缩放 | Task 自动压缩、触发比例及 Token 预留，见上方说明 |
+| `loop_guard` | object | 否 | 启用 | Task 通用工具循环保护及告警/阻断阈值，见上方说明 |
 
 #### 工作区配置
 

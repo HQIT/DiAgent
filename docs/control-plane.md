@@ -291,7 +291,7 @@ curl -H "Authorization: Bearer $DIAGENT_TASK_API_TOKEN" \
 | 字段 | 类型、缺省及边界 |
 | --- | --- |
 | `tool_ids` | 最多 64 个唯一非空字符串，可为空数组。请求只能选择 profile 授予工具的子集，永久拒绝 `office`。 |
-| `recursion_limit` | 正安全整数；上限为 `min(control.max_recursion_limit, task.recursion_limit ?? 100)`，没有私有上限时使用任务上限或 100。 |
+| `recursion_limit` | 正安全整数；上限为 `min(control.max_recursion_limit, task.recursion_limit ?? 100)`，没有私有上限时使用任务上限或 100。生效上限始终写入执行配置；独立 Task 的默认 200 不改变 HTTP 入口的默认 100。 |
 | `max_tool_rounds` | 正安全整数；私有策略与任务模板设置上限时取较小值，两者均未设置时可由请求给定。 |
 | `timeout_ms` | 安全整数 1000–2147483647；上限依次取 `control.resources.timeout_ms`、部署默认超时、1800000。 |
 | `trace_level` | `off` / `standard` / `full`；生效值依次取请求、`default_trace_level`、`standard`，不得超过 `max_trace_level`。 |
@@ -364,6 +364,8 @@ X-Accel-Buffering: no
 ## 检查点暂停与恢复
 
 普通任务不会启用检查点。提交 `pause_on_limit: true` 时，profile 必须配置 `allow_pause_on_limit: true`，否则返回 `403`。开启后要求显式 `tool_selection.tool_ids`（公共模板或请求 `tool_ids`），只接受 `shell/read/read_image/glob/grep/write/edit`、`skill` 及选中的宿主工具，不允许 MCP、`publish_event` 或具名子 Agent，且必须使用模型 broker。不兼容组合返回 `400`；broker 被部署选项禁用时返回 `500`。
+
+控制平面根据已校验的 `pause_on_limit` 将执行配置的 `task.on_step_limit` 显式设为 `pause` 或 `fail`，覆盖公共模板中的同名字段。暂停模式由 HTTP 选择和私有授权共同决定，不由公共模板单独启用。
 
 ```json
 {"profile":"reviewer","prompt":"查询并评阅资料","tool_ids":["read","lookup"],"recursion_limit":2,"pause_on_limit":true}

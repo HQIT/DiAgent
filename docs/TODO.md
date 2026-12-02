@@ -4,6 +4,16 @@
 
 v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次性任务和在线服务统一使用 DSH，旧镜像仅用于切换验证与回滚。
 
+## 控制平面分支合并与轨迹修复
+
+- [x] 将 `origin/rewrite/dsh-v0.1`（`c7612ac`，含 PR #15）合并至控制平面分支，保留双方功能与全部测试。Task 本地脚本与 CI 的完整 Node 参数逐字一致，同时包含 loop-guard、task-trace 和既有 API 测试，control 构建/测试/发布步骤保留。
+
+  2026-12-02 本地证据（Windows / Node 24.18.0）：`npm run build` 零错误；五个定向文件 **169 项，168 通过、1 项 Linux 专用跳过、0 失败/取消**（`.cache/pr16-merge-targeted.log`）；`npm run test:task-api` 最终 **322 项，321 通过、1 项 Unix 权限测试跳过、0 失败/取消**（`.cache/pr16-merge-task-api-final.log`）。控制平面显式写入原默认 100，独立 Task 默认仍为 200；已授权 HTTP 暂停模式映射为显式 `on_step_limit`，避免公共模板绕过授权或覆盖已批准暂停。三个兼容用例均先失败再通过，既有配置深比较保留并补齐显式字段，权威控制平面文档同步。
+
+  独立代码/HLD 评审通过。实际调用者为 TaskJobs 提交/恢复、loadTaskProfile/applyOverrides 和 Docker 配置边界；在原装配位置物化策略，未增加接口、策略层或运行依赖。控制平面隔离复制清单 smoke 独立 **1/1 通过**，PR #15 的配置/schema、循环守卫及相关测试与目标分支逐文件一致。`git diff --check` 与 tracked 文件冲突标记扫描通过。原 worktree 的 Git 元数据只读，合并与提交使用项目 `.cache/pr16-integration.git` 内的独立元数据；以 Git bundle 交付，原分支引用更新待父 Agent 执行。未推送，Linux task-base/control 镜像验收由父 Agent 执行。
+
+- [ ] 以 TDD 验证 `TaskTrace.observe()` 忽略非 append 工具结果替换事件，保留普通和 append 结果，单独提交修复并记录代码/HLD 双评审及最终验证。
+
 ## 下一步 · DiOS 任务反馈与执行轨迹
 
 - [ ] 从 DiOS 事件日志和活动总览打开同一份任务详情，按任务 ID 查到当前状态、成功结果、失败原因及本次执行已登记的产物。界面刷新后仍可查看终态。
@@ -32,6 +42,16 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 - [ ] 让目标环境分别按 digest 选择 task 和 service，走现有 [Reviewer 切换与回滚验收](2026-11-reviewer-cutover.md)，并验证常驻容器实际使用的镜像和回滚。两类镜像可独立切换，常驻服务切换还需满足下方兼容项。
 
 ## 当前工作
+
+- [x] 压缩事件去重、压缩阈值配置、显式步数暂停/失败与通用循环守卫。按 `observe` 文件协议、配置/schema、生成 profile 和 Cordis 工具执行钩子逐项红绿验证；未注入步数倒计时或收尾提示，未修改开发依赖目录。Linux 容器复验及提交发布由操作者执行。
+
+  2026-12-02 验收：历史 `tool/result` 替换先复现重复 `tool_finished`，过滤非 append 后通过；无 surfaceOp 及显式 append 保持原事件。128K 模型的压缩补丁先缺失而失败，装配后验证 `0.85 / 15360`；1M headroom 封顶 65536，显式覆盖、未配置时不补丁和非法边界均通过。实际 DSH 构造器覆盖零 headroom、低比例及小窗口。Task 新字段全部可选；Task 默认步数 200，Chat 保持 100。显式 pause 沿用协议目录与本地工具安全约束，显式 fail 优先环境变量且拒绝恢复会话。请求前插件始终执行步数限制，真实 DSH 子进程验证 fail 模式上游仅收到一次请求，结果为 `failed / step_limit`。
+
+  循环守卫逐项红绿：递增文件名且输出不变时第三次结果告警、第五次调用前拒绝；相同错误（含变化行号）第三次告警、第四次拒绝；双循环第六次结果告警、第八次调用前拒绝；正常输出中的编号/字节数递增不误报；内部嵌套委派（`execution.parent`）不双重计数或误触发双循环。不同输出/工具、Agent 隔离、关闭开关、参数排序、拒绝后保持阻断、并行不同输出及扩展窗口均有测试。每 Agent 仅保留有界哈希摘要；大于 8192 字符及非文本结果保守清空历史，避免截断采样把进展误判为相同输出。真实 DSH 工具管线验证告警进入后续模型上下文、第五次工具调用返回守卫拒绝。
+
+  四项功能分别完成独立代码/HLD 双审，最终均通过，无剩余阻塞。评审发现并红绿修复 DSH 零 headroom 的摘要正整数约束、低触发比例与默认保留比例冲突、工具名数字后缀误合并、高告警阈值先被特殊模式阻断、内部嵌套委派双重计数以及正常输出数字归一化误报等问题。继续复用 `TaskResultProtocol.observe/open`、Task/Chat 的 `writeProfile`、`model-request` 及 Cordis pre/post 工具钩子；没有业务类型判断，也未引入策略注册表或预算管理层。并行已放行调用无法撤回、错误输出数字归一化和长/非文本跳过属于已记录的启发式边界。
+
+  验证证据（2026-12-02）：`npm run build` 通过；Linux 容器（`chatecnu/diagent-office-runtime:0.2`）全量 12 个测试文件（含 `test:task` 新增 `tests/loop-guard.test.mjs`、`tests/prune-runtime.test.mjs` 与 `tests/dsh-service.test.mjs`）**334 通过、1 项非 Linux 平台跳过、0 失败**，其中专项 4 文件 **158/158 全部通过**（含跨进程检查点暂停/恢复与真实 DSH 工具管线循环拒绝）。`package.json` `test:task` 与 `.github/workflows/build-dsh-image.yml` 同步纳入 `tests/loop-guard.test.mjs`，`git diff --check` 干净。
 
 - [ ] 将最小内核与双镜像两个提交整合到 `af380a2`：保留运行时加固与授权能力包，核对 CI 测试清单，完成 Windows 构建、全量回归和独立代码/HLD 评审。原 worktree 的 Git 元数据超出沙箱可写范围，先在项目内隔离副本重放并验证，原分支更新待执行。
 

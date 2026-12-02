@@ -139,6 +139,13 @@ test('checkpoint pause is opt in and accepts only explicit local tool grants wit
   assert.throws(() => parseTaskInput({ profile: 'reviewer', prompt: 'Run', pause_on_limit: 'true' }), { status: 400 });
 });
 
+test('authorized HTTP pause overrides fail in the public task template', async t => {
+  const { profile } = await fixture(t, { allow_pause_on_limit: true }, { tool_selection: { tool_ids: ['read'] }, on_step_limit: 'fail' });
+  const loaded = await loadTaskProfile(profile, 'Review', { modelPool, overrides: { pause_on_limit: true } });
+  assert.equal(loaded.pauseOnLimit, true);
+  assert.equal(loaded.taskConfig.task.on_step_limit, 'pause');
+});
+
 test('Docker grants host bridge and checkpoint flags only when requested and validates resume UUID', async () => {
   const { buildDockerRunArgs } = await import('../dist/task-api/docker.js');
   const launch = { id: randomUUID(), workspace: '/work', profile: '/profile', config: '/task.json', protocolDir: '/control' };
