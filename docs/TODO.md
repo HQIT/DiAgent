@@ -207,6 +207,14 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 独立任务控制平面
 
+- [x] 控制平面生产加固：产物使用校验后的句柄并与恢复互斥，停止未完成时拒绝读取；工具账本记录参数指纹；提交支持持久幂等与上传摘要；任务列表限制响应数量；提供进程根锁、优雅退出、启动暂存回收和离线保留 CLI。新增零 npm 依赖，运行依赖保持 control 复制清单闭包，接口与运维边界统一见 [控制平面](control-plane.md)。
+
+  2026-12-02 本地证据（Windows / Node **24.22.1**）：逐行为红绿测试覆盖缺失的句柄打开、遍历上限、停止保护、参数冲突、幂等重放、列表、根锁、暂存清理、保留策略与请求关联。独立评审发现下载错误污染状态查询、幂等冲突先触发 Docker 查询、恢复排队阻塞和 HTTP 排空前释放锁，均已处理并复验。两个陈旧锁接管者同时获锁的确定性测试先报告 2 个成功，再验证仅 1 个成功；增加短期独占恢复锁。Windows 替换锁误删及模拟 inode Number 精度碰撞先失败，根锁与产物改用 BigInt 身份校验后通过。
+
+  最终 `npm.cmd run build` 零 TypeScript 错误；`npm.cmd run test:task-api` **383 项，382 通过、1 项 Unix chmod 测试平台跳过、0 失败、0 取消**；`node --test tests/task-api-control-runtime.test.mjs` **1/1 通过**。新增 `tests/task-api-hardening.test.mjs` **60/60 通过**，已加入 npm 定向命令与 control 镜像 CI 清单。`git diff --check` 与全部改动文件的调试输出、会话代号扫描通过。
+
+  独立代码和 HLD 最终复审均通过，各自复跑加固与依赖闭包 **61/61 通过**。实际复用者为工具账本/提交指纹、任务列表/保留扫描和控制器/保留 CLI；未引入通用存储框架或额外设计模式。PID namespace、容器 PID 复用与接管途中崩溃残留恢复锁的人工核查边界已写入权威文档。未执行 Docker 构建、容器部署、CI、提交或推送；Linux 镜像与真实 Docker 停止、重启及挂载回归仍由操作者验收。
+
 - [x] 容器化控制器的本地实现与验收完成：基于 `167979b` 完成 DooD bind 路径翻译、jobs/profile 命名卷子路径、启动配置互斥校验、独立 `control` 镜像、Compose 与三目标 CI。权威部署及 HTTP 契约统一见 [控制平面](control-plane.md)；README 与 AGENTS.md 已同步。开工约定为逐行为 TDD，Docker 构建、部署和发布由操作者执行。
 
   2026-12-02 本地证据（Windows / Node **24.22.1**）：POSIX bind 翻译先失败再通过；越界路径 6 项先报告缺少异常，再通过；目录和单文件命名卷参数先失败再通过；非法映射与输入校验先出现 39 个失败，再全部通过；真实 server CLI 的两组冲突先超时未拒绝，再在监听前退出。新增挂载文件 **57/57 通过**；独立依赖闭包 smoke **1/1 通过**，仅复制 task-api、bearer-token、task/config 和 yaml 并阻止从外部补依赖，未引入 DSH 运行依赖。

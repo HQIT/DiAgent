@@ -1,8 +1,8 @@
 /** 私有宿主工具策略与耐久调用账本；外部授权不进入容器协议目录。 */
 import { taskWorkspaceTools } from '../task/config.js';
-import { isMissingPath, isObject, TaskApiError } from './inputs.js';
+import { canonicalJson, isMissingPath, isObject, TaskApiError } from './inputs.js';
 import { isGatewayUrl } from './models.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, open, rename, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
@@ -51,6 +51,7 @@ export function parseHostToolPolicies(value: unknown): HostToolPolicy[] {
 }
 
 export interface LedgerEntry {
+  arguments_sha256?: string;
   call_id: string;
   tool: string;
   side_effect: 'readonly' | 'mutating';
@@ -76,7 +77,8 @@ const cleanText = (value: unknown, limit = 320): string => typeof value === 'str
 
 function isLedgerEntry(id: string, entry: unknown): entry is LedgerEntry {
   if (!isObject(entry) || !callIdPattern.test(id) || entry.call_id !== id
-      || Object.keys(entry).some(key => !['call_id', 'tool', 'side_effect', 'status', 'started_at', 'finished_at', 'http_status', 'body'].includes(key))
+      || Object.keys(entry).some(key => !['call_id', 'tool', 'side_effect', 'status', 'started_at', 'finished_at', 'http_status', 'body', 'arguments_sha256'].includes(key))
+      || (entry.arguments_sha256 !== undefined && (typeof entry.arguments_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.arguments_sha256)))
       || typeof entry.tool !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(entry.tool)
       || !['readonly', 'mutating'].includes(entry.side_effect as string)
       || typeof entry.started_at !== 'string' || !Number.isFinite(Date.parse(entry.started_at))) return false;
@@ -152,10 +154,12 @@ export class HostToolLedger {
         || typeof id !== 'string' || !callIdPattern.test(id) || !policy || !isObject(args)) {
       return failure(400, 'invalid_tool_call', 'Expected an approved tool, valid call_id and object arguments');
     }
+    const argsHash = createHash('sha256').update(canonicalJson(args)).digest('hex');
     let auth: string | undefined;
     const early = await this.#serialize(async () => {
       const entry = this.#entries.get(id);
       if (entry?.tool !== undefined && entry.tool !== tool) return failure(409, 'call_id_mismatch', 'call_id was already used for another tool');
+      if (entry?.arguments_sha256 !== undefined && entry.arguments_sha256 !== argsHash) return failure(409, 'call_id_arguments_mismatch', 'call_id was already used with different arguments');
       if (entry?.status === 'completed') return { status: entry.http_status!, body: entry.body! };
       if (this.#inFlight.has(id)) return failure(409, 'tool_call_in_progress', 'Host tool call is already in progress');
       if (entry?.side_effect === 'mutating') return failure(409, 'tool_outcome_unknown', 'Mutating host tool call outcome is unknown after interruption');
@@ -166,7 +170,7 @@ export class HostToolLedger {
         if (!auth || !/^[\t !-~]+$/.test(auth)) return failure(500, 'host_tool_misconfigured', 'Host tool credential is unavailable');
       }
       if (signal.aborted || options.brokerSignal?.aborted) return failure(499, 'host_tool_aborted', 'Host tool request was cancelled');
-      this.#entries.set(id, { call_id: id, tool: policy.name, side_effect: policy.side_effect, status: 'started', started_at: new Date().toISOString() });
+      this.#entries.set(id, { call_id: id, tool: policy.name, arguments_sha256: argsHash, side_effect: policy.side_effect, status: 'started', started_at: new Date().toISOString() });
       await this.#persist();
       this.#inFlight.add(id);
       return undefined;

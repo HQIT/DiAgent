@@ -1,12 +1,13 @@
 /** 有界 multipart 状态机：只缓存头部、JSON 和分隔符尾部，二进制直接写入私有暂存目录。 */
 import { createWriteStream, type WriteStream } from 'node:fs';
+import { createHash, type Hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { isPathSegment, parseTaskInput, TaskApiError, type TaskInput } from './inputs.js';
 
-export interface StagedFile { name: string; path: string; }
+export interface StagedFile { name: string; path: string; size?: number; sha256?: string; }
 export interface MultipartInput { input: TaskInput; files: StagedFile[]; cleanup(): Promise<void>; }
 const bad = () => new TaskApiError(400, 'Invalid multipart task submission');
 
@@ -53,6 +54,7 @@ export async function readMultipart(req: IncomingMessage, root: string, maxUploa
   let bytes = 0;
   let writer: WriteStream | undefined;
   let writerDone: Promise<void> | undefined;
+  let fileHash: Hash | undefined;
   let payload: Buffer[] = [];
   let payloadBytes = 0;
   let hasPayload = false;
@@ -65,6 +67,8 @@ export async function readMultipart(req: IncomingMessage, root: string, maxUploa
       if (payloadBytes > 1024 * 1024) throw new TaskApiError(413, 'Multipart payload exceeds 1 MiB');
       payload.push(chunk);
     } else if (chunk.length && writer) {
+      fileHash!.update(chunk);
+      files.at(-1)!.size! += chunk.length;
       await new Promise<void>((resolve, reject) => writer!.write(chunk, error => error ? reject(error) : resolve()));
     }
   };
@@ -95,7 +99,8 @@ export async function readMultipart(req: IncomingMessage, root: string, maxUploa
             if (!['file', 'files'].includes(part.name) || !name || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(name)
                 || !isPathSegment(name) || name.toLowerCase() === 'output' || names.has(name.toLowerCase()) || files.length >= 64) throw bad();
             names.add(name.toLowerCase());
-            const file = { name, path: join(directory, name) };
+            const file = { name, path: join(directory, name), size: 0 };
+            fileHash = createHash('sha256');
             files.push(file);
             writer = createWriteStream(file.path, { flags: 'wx', mode: 0o600 });
             writerDone = finished(writer);
@@ -123,7 +128,7 @@ export async function readMultipart(req: IncomingMessage, root: string, maxUploa
             continue;
           }
           await consume(buffered.subarray(0, index));
-          if (writer) { writer.end(); await writerDone; writer = undefined; writerDone = undefined; }
+          if (writer) { writer.end(); await writerDone; files.at(-1)!.sha256 = fileHash!.digest('hex'); writer = undefined; writerDone = undefined; }
           buffered = buffered.subarray(index + delimiter.length + 2);
           state = suffix === '--' ? 'done' : 'headers';
           if (state === 'done') { buffered = Buffer.alloc(0); break; }
