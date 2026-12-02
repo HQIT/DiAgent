@@ -56,6 +56,18 @@ test('the bundled DSH task config satisfies the published schema', async () => {
   assert.equal(validate(config), true, JSON.stringify(validate.errors));
 });
 
+test('the task schema accepts compaction overrides and rejects invalid bounds', async () => {
+  const validate = new Ajv({ strict: false }).compile(await schema('task-config.schema.json'));
+  const config = { models: { models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://model.test/v1',
+  } } }, task: { task: 'Inspect data', compaction: { auto: false, threshold_ratio: 0.98, headroom_tokens: 0 } } };
+  assert.equal(validate(config), true, JSON.stringify(validate.errors));
+  for (const compaction of [null, [], { auto: 'false' }, { threshold_ratio: 0.09 }, { threshold_ratio: 0.99 },
+    { headroom_tokens: -1 }, { headroom_tokens: 1.5 }, { headroom_tokens: 9007199254740992 }, { typo: true }]) {
+    assert.equal(validate({ ...config, task: { ...config.task, compaction } }), false, JSON.stringify(compaction));
+  }
+});
+
 test('a failed result requires a stable error code', async () => {
   const validate = ajv.compile(await schema('task-result.schema.json'));
   const failed = { version: 2, status: 'failed', summary: '', artifacts: [], steps: 1 };
@@ -63,6 +75,31 @@ test('a failed result requires a stable error code', async () => {
   assert.equal(validate(failed), false);
   assert.equal(validate({ ...failed, error_code: 'step_limit', error: 'step_limit' }), true,
     JSON.stringify(validate.errors));
+});
+
+test('task schema accepts explicit step limit modes and rejects other values', async () => {
+  const validate = new Ajv({ strict: false }).compile(await schema('task-config.schema.json'));
+  const config = { models: { models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://model.test/v1',
+  } } }, task: { task: 'Inspect data' } };
+  for (const on_step_limit of ['fail', 'pause']) {
+    assert.equal(validate({ ...config, task: { ...config.task, on_step_limit } }), true, JSON.stringify(validate.errors));
+  }
+  for (const on_step_limit of [null, false, 'stop', 1]) {
+    assert.equal(validate({ ...config, task: { ...config.task, on_step_limit } }), false);
+  }
+});
+
+test('task schema accepts optional loop guard controls and bounds their memory cost', async () => {
+  const validate = new Ajv({ strict: false }).compile(await schema('task-config.schema.json'));
+  const config = { models: { models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://model.test/v1',
+  } } }, task: { task: 'Inspect data', loop_guard: { enabled: false, warn_threshold: 2, block_threshold: 128 } } };
+  assert.equal(validate(config), true, JSON.stringify(validate.errors));
+  for (const loop_guard of [null, [], false, { enabled: 'false' }, { warn_threshold: 1 }, { warn_threshold: 128 },
+    { warn_threshold: 2.5 }, { block_threshold: 2 }, { block_threshold: 129 }, { block_threshold: '5' }, { unknown: true }]) {
+    assert.equal(validate({ ...config, task: { ...config.task, loop_guard } }), false, JSON.stringify(loop_guard));
+  }
 });
 
 test('task events carry their type-specific fields', async () => {

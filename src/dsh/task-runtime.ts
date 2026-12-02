@@ -21,7 +21,7 @@ export interface PersistentDshTurn {
 }
 
 export class DshTurnError extends Error {
-  constructor(readonly reason: string, code?: string) {
+  constructor(readonly reason: string, readonly code?: string) {
     super('DSH did not complete the task: ' + (code ? reason + ' (' + code + ')' : reason));
   }
 }

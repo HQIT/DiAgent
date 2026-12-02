@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local';
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
 import { apply as hostTools } from '../dist/dsh/plugins/host-tools.js';
 import { apply as fileScope } from '../dist/dsh/plugins/task-file-scope.js';
 import { loadTaskConfig } from '../dist/task/config.js';
@@ -308,6 +309,134 @@ test('read probes at most the first 8192 bytes', async context => {
 async function profileRows(context, task = {}, model = {}) {
   const { config, home, workspace } = await taskFixture(context, task, model);
   return JSON.parse(await readFile(await writeTaskProfile(config, home, join(workspace, 'outputs')), 'utf8'));
+}
+
+test('a 128K model compacts at 85 percent with twelve percent headroom', async context => {
+  const rows = await profileRows(context, {}, { context_length: 128000 });
+  assert.deepEqual(rows.find(row => row.id === 'compaction-basic')?.config,
+    { thresholdRatio: 0.85, headroomTokens: 15360 });
+});
+
+test('a 1M model caps compaction headroom at 65536 tokens', async context => {
+  const rows = await profileRows(context, {}, { context_length: 1000000 });
+  assert.deepEqual(rows.find(row => row.id === 'compaction-basic')?.config,
+    { thresholdRatio: 0.85, headroomTokens: 65536 });
+});
+
+test('omitting both context and compaction preserves the SDK compaction configuration', async context => {
+  assert.equal((await profileRows(context)).find(row => row.id === 'compaction-basic'), undefined);
+});
+
+test('task compaction overrides survive parsing and profile generation', async context => {
+  const rows = await profileRows(context, {
+    compaction: { auto: false, threshold_ratio: 0.9, headroom_tokens: 0 },
+  }, { context_length: 128000 });
+  assert.deepEqual(rows.find(row => row.id === 'compaction-basic')?.config,
+    { auto: false, thresholdRatio: 0.9, headroomTokens: 0, maxTokens: 65536 });
+});
+
+test('explicit compaction without a context window leaves headroom unspecified', async context => {
+  const rows = await profileRows(context, { compaction: { auto: true } });
+  assert.deepEqual(rows.find(row => row.id === 'compaction-basic')?.config, { auto: true, thresholdRatio: 0.85 });
+});
+
+for (const [task, model] of [
+  [{ compaction: { headroom_tokens: 0 } }, {}],
+  [{ compaction: { threshold_ratio: 0.1 } }, { context_length: 128000 }],
+  [{}, { context_length: 8 }],
+]) {
+  test(`legal compaction boundaries initialize DSH: ${JSON.stringify([task, model])}`, async context => {
+    const rows = await profileRows(context, task, model);
+    const config = rows.find(row => row.id === 'compaction-basic').config;
+    assert.doesNotThrow(() => new BasicCompactionEngine(new Context(), { ...config, auto: false }));
+  });
+}
+
+test('task on_step_limit pause enables a checkpoint without the legacy flag', async context => {
+  const { config, directory, workspace } = await taskFixture(context, {
+    on_step_limit: 'pause', tool_selection: { tool_ids: [] },
+  });
+  const protocol = await TaskResultProtocol.open({ DIAGENT_TASK_PROTOCOL_DIR: join(directory, 'control') },
+    { ...config, outputDir: join(workspace, 'output') });
+  assert.ok(protocol.checkpoint);
+});
+
+for (const flag of [undefined, 'false', 'true']) {
+  test(`explicit fail overrides pause environment ${flag}`, async context => {
+    const { config, directory, workspace } = await taskFixture(context, { on_step_limit: 'fail' });
+    const protocol = await TaskResultProtocol.open({
+      DIAGENT_TASK_PROTOCOL_DIR: join(directory, 'control'), DIAGENT_TASK_PAUSE_ON_LIMIT: flag,
+    }, { ...config, outputDir: join(workspace, 'output') });
+    assert.equal(protocol.checkpoint, undefined);
+  });
+}
+
+test('explicit fail rejects a resume session', async context => {
+  const { config, directory, workspace } = await taskFixture(context, { on_step_limit: 'fail' });
+  await assert.rejects(TaskResultProtocol.open({
+    DIAGENT_TASK_PROTOCOL_DIR: join(directory, 'control'), DIAGENT_TASK_PAUSE_ON_LIMIT: 'true',
+    DIAGENT_TASK_RESUME_SESSION: '11111111-1111-1111-1111-111111111111',
+  }, { ...config, outputDir: join(workspace, 'output') }), /valid session/);
+});
+
+test('explicit pause still requires a protocol directory and local tools', async context => {
+  const { config, directory, workspace } = await taskFixture(context, { on_step_limit: 'pause' });
+  await assert.rejects(TaskResultProtocol.open({}, config), /absolute path/);
+  await assert.rejects(TaskResultProtocol.open({ DIAGENT_TASK_PROTOCOL_DIR: join(directory, 'control') },
+    { ...config, outputDir: join(workspace, 'output'), toolIds: ['mcp'] }), /require local tools/);
+});
+
+for (const on_step_limit of [null, false, 'stop', 1]) {
+  test(`invalid on_step_limit is rejected: ${on_step_limit}`, async context => {
+    await assert.rejects(taskFixture(context, { on_step_limit }), /on_step_limit/);
+  });
+}
+
+test('task request budget is enforced before any excess upstream request in fail mode', async context => {
+  const rows = await profileRows(context, { recursion_limit: 2, on_step_limit: 'fail' });
+  const config = rows.at(-1).insert.find(row => row.id === 'diagent-model-request').config;
+  assert.equal(config.stepLimit, 2);
+  assert.equal(config.budgetMarker, undefined);
+  let request;
+  modelRequest({ on(_event, handler) { request = handler; } }, config);
+  let calls = 0;
+  const next = async () => { calls++; return { model: 'fixture' }; };
+  await request({ step: 2 }, next);
+  await assert.rejects(request({ step: 3 }, next), /Task exceeded its configured step limit/);
+  assert.equal(calls, 1);
+});
+
+test('task defaults to a generous 200 steps', async context => {
+  assert.equal((await taskFixture(context)).config.stepLimit, 200);
+});
+
+test('task runs enable the generic loop guard by default and allow explicit overrides', async context => {
+  const defaults = await profileRows(context);
+  assert.ok(defaults.at(-1).insert.find(row => row.id === 'diagent-loop-guard'));
+  const rows = await profileRows(context, { loop_guard: { enabled: true, warn_threshold: 4, block_threshold: 7 } });
+  assert.deepEqual(rows.at(-1).insert.find(row => row.id === 'diagent-loop-guard').config,
+    { enabled: true, warnThreshold: 4, blockThreshold: 7 });
+});
+
+test('loop_guard enabled false omits the task plugin', async context => {
+  const rows = await profileRows(context, { loop_guard: { enabled: false } });
+  assert.equal(rows.at(-1).insert.find(row => row.id === 'diagent-loop-guard'), undefined);
+});
+
+for (const loop_guard of [null, [], false, { enabled: 'false' }, { warn_threshold: 1 }, { warn_threshold: 128 },
+  { warn_threshold: 2.5 }, { block_threshold: 2 }, { block_threshold: 129 }, { block_threshold: '5' },
+  { warn_threshold: 4, block_threshold: 4 }, { warn_threshold: 6 }, { unknown: true }]) {
+  test(`invalid loop_guard controls are rejected: ${JSON.stringify(loop_guard)}`, async context => {
+    await assert.rejects(taskFixture(context, { loop_guard }), /task.loop_guard/);
+  });
+}
+
+for (const compaction of [null, [], false, { auto: 'false' }, { threshold_ratio: 0.09 },
+  { threshold_ratio: 0.99 }, { threshold_ratio: '0.85' }, { headroom_tokens: -1 },
+  { headroom_tokens: 1.5 }, { headroom_tokens: '0' }, { headroom_tokens: 9007199254740992 }, { typo: true }]) {
+  test(`task compaction rejects invalid bounds ${JSON.stringify(compaction)}`, async context => {
+    await assert.rejects(taskFixture(context, { compaction }), /task.compaction/);
+  });
 }
 
 test('headless tasks disable desktop presentation and harness identity instructions', async context => {

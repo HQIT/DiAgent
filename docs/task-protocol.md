@@ -60,6 +60,10 @@ node --test tests/task-protocol-schema.test.mjs
 | `task.subagents` | 具名子 Agent；不能与宿主工具同时启用 |
 | `task.output` | 运行目录内的结果文件和日志文件名 |
 | `task.trigger.mode` | 当前只支持 `once` |
+| `task.recursion_limit` | Task 步数上限，默认 200；在超额模型请求前停止，不注入倒计时或收尾提示 |
+| `task.on_step_limit` | 可选 `fail` / `pause`，显式值优先于 `DIAGENT_TASK_PAUSE_ON_LIMIT`；`fail` 与恢复会话不兼容，`pause` 仍须满足检查点安全约束 |
+| `task.compaction` | 可选 `auto`、`threshold_ratio`（0.1–0.98）、`headroom_tokens`（非负安全整数）；模型窗口缩放及 DSH 约束见 [README](../README.md#typescript--dsh-一次性任务试点) |
+| `task.loop_guard` | 默认启用通用连续重复/错误/双循环保护；可配置 `enabled`、`warn_threshold`、`block_threshold`，阈值及检测边界见 [README](../README.md#typescript--dsh-一次性任务试点) |
 
 ## 环境变量
 
@@ -73,7 +77,7 @@ node --test tests/task-protocol-schema.test.mjs
 | `DIAGENT_TASK_MODEL_REFRESH_PATH` | 可选的模型刷新凭据文件；需与受管模型入口一起使用 |
 | `DIAGENT_TASK_HOST_TOOL_BRIDGE` | `true` 时允许 `task.host_tools` |
 | `DIAGENT_TASK_CUSTOM_SKILLS` | `true` 时允许 `task.extra_skill_roots` |
-| `DIAGENT_TASK_PAUSE_ON_LIMIT` | `true` 时步数耗尽返回 `paused` |
+| `DIAGENT_TASK_PAUSE_ON_LIMIT` | 未配置 `task.on_step_limit` 时，`true` 表示步数耗尽返回 `paused` |
 | `DIAGENT_TASK_RESUME_SESSION` | 续跑时复用原 DSH 会话 UUID |
 | `DIAGENT_ENABLE_DIOS_EVENTS` | 显式 `true` / `false` 优先；省略时，设置了 `DIAGENT_TASK_PROTOCOL_DIR` 或 `DIAGENT_TASK_MODEL_SOCKET` 则默认关闭，否则默认开启以兼容旧 DiOS 任务；其他值拒绝 |
 
