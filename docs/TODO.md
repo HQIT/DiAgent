@@ -45,6 +45,14 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
 ## 当前工作
 
+- [x] Stage 1 通用任务隔离与执行守卫的实现和本地验收：协议输出默认置于协议目录，收尾文本 I/O 不覆盖真实终态；Shell 拦截工作区根与保护目录的破坏性删除；循环拒绝达到阈值后在请求前熔断。无业务特化、倒计时或收尾提示，未修改开发 `node_modules`。
+
+  2026-12-02 TDD 证据：协议目录输出先被拒绝、运行目录删除后先触发 ENOENT；修复后工作区产物回收保持兼容，工作区外运行目录登记空产物。真实 main 的成功/失败文本路径不可写与目录删除场景，先复现执行失败或步数被覆盖，再验证保留终态和步数（`.cache/isolation-main-red.log`、`.cache/isolation-main-green.log`）。Shell 从插件缺失红测到根目录/保护目录拒绝及定向删除放行，配置/schema/profile 均有红绿；独立 HLD 找到 `command -p --` 前缀组合漏检，已复现并修复。循环计数、重置、嵌套忽略、默认第六次熔断及显式阈值通过；真实 DSH 固执模型在两次拒绝后仅发出 6 次上游请求，下一次请求前以 `DIAGENT_LOOP_GUARD` 结束。当前 SDK 仅为 `LlmError` 保留这类终态码，直接 `HarnessError` 的实测结果为 `UNKNOWN`（`.cache/loop-real-diagnostic.log`）；使用公开 `LlmError.fromFailure` 包装指定 `HarnessError` 并保留 cause，无依赖修改。CLI 验证存在暂停 marker 时仍返回 `failed / loop_detected` 和真实步数。
+
+  最终本地验证（Windows / Node **24.18.0**）：`npm run build` 零错误；指定六个测试文件 **257 项，255 通过、2 项 Linux 专用跳过、0 失败/取消**（`.cache/stage1-targeted-final.log`）；`npm run test:task-api` **323 项，322 通过、1 项 Unix 权限测试跳过、0 失败/取消**（`.cache/stage1-task-api.log`）。`git diff --check` 通过，本地 `test:task` 与 CI 的完整 Node 参数逐字一致，保留 loop-guard、task-trace 并加入 shell-guard。独立代码/HLD 评审最终通过；新增技能视图测试的 Windows junction fixture 已修正并独立复验。工作区外运行目录自动省略根及子 Agent 的产物目录提示，避免引导写入只读协议目录。
+
+  实际调用链为 `runDshTask → writeTaskProfile → Cordis hooks`；profile 汇总保护根，Shell 插件检查命令，loop 插件按 Agent 保存有界状态，main 翻译终态，协议对象负责稳定结果。文本副本写入由私有 helper 复用于完成/错误/暂停；无需新策略层、注册表、错误适配层或运行依赖，control 复制清单不变。未提交、推送、创建 PR 或运行 Docker；父 Agent 仍需完成 Linux task-base/control 容器回归，重点执行真实 Shell 自删 `output/run-task`、检查点恢复与 bwrap 工作区外协议目录只读验证。
+
 - [x] 压缩事件去重、压缩阈值配置、显式步数暂停/失败与通用循环守卫。按 `observe` 文件协议、配置/schema、生成 profile 和 Cordis 工具执行钩子逐项红绿验证；未注入步数倒计时或收尾提示，未修改开发依赖目录。Linux 容器复验及提交发布由操作者执行。
 
   2026-12-02 验收：历史 `tool/result` 替换先复现重复 `tool_finished`，过滤非 append 后通过；无 surfaceOp 及显式 append 保持原事件。128K 模型的压缩补丁先缺失而失败，装配后验证 `0.85 / 15360`；1M headroom 封顶 65536，显式覆盖、未配置时不补丁和非法边界均通过。实际 DSH 构造器覆盖零 headroom、低比例及小窗口。Task 新字段全部可选；Task 默认步数 200，Chat 保持 100。显式 pause 沿用协议目录与本地工具安全约束，显式 fail 优先环境变量且拒绝恢复会话。请求前插件始终执行步数限制，真实 DSH 子进程验证 fail 模式上游仅收到一次请求，结果为 `failed / step_limit`。
