@@ -78,6 +78,35 @@ for (const [level, limit] of [['standard', 16 * 1024], ['full', 256 * 1024]]) {
   }, { DIAGENT_TASK_TRACE_LEVEL: level }));
 }
 
+test('trace ignores tool result replacements and keeps normal and append results', () => fixture(async (protocol, root) => {
+  await protocol.observeTrace({ sessionId: 'root', isRoot: true, event: { type: 'tool/call', data: {
+    turn: 1, step: 1, callId: 'normal-call', name: 'read', arguments: '{}',
+  } } });
+  await protocol.observeTrace({ sessionId: 'root', isRoot: true, event: { type: 'tool/result', surfaceOp: undefined, data: {
+    turn: 1, step: 1, message: { toolCallId: 'normal-call', content: [{ type: 'text', text: 'original result' }] },
+  } } });
+  await protocol.observeTrace({ sessionId: 'root', isRoot: true, event: { type: 'tool/result',
+    surfaceOp: { op: 'replace', startSeq: 17, endSeq: 17 }, data: {
+      turn: 1, step: 1, message: { toolCallId: 'normal-call', content: [{ type: 'text', text: 'compacted result' }] },
+    } } });
+  await protocol.observeTrace({ sessionId: 'root', isRoot: true, event: { type: 'tool/call', data: {
+    turn: 1, step: 2, callId: 'append-call', name: 'write', arguments: '{}',
+  } } });
+  await protocol.observeTrace({ sessionId: 'root', isRoot: true, event: { type: 'tool/result', surfaceOp: 'append', data: {
+    turn: 1, step: 2, message: { toolCallId: 'append-call', content: [{ type: 'text', text: 'appended result' }] },
+  } } });
+
+  const trace = await lines(root);
+  assert.deepEqual(trace.map(row => row.type), ['started', 'tool_call', 'tool_result', 'tool_call', 'tool_result']);
+  const results = trace.filter(row => row.type === 'tool_result');
+  assert.deepEqual(results.map(row => [row.data.call_id, row.data.tool, row.data.output]), [
+    ['normal-call', 'read', [{ type: 'text', text: 'original result' }]],
+    ['append-call', 'write', [{ type: 'text', text: 'appended result' }]],
+  ]);
+  assert.ok(results.every(row => Number.isFinite(row.data.duration_ms) && row.data.duration_ms >= 0));
+  assert.deepEqual(trace.map(row => row.seq), [1, 2, 3, 4, 5]);
+}));
+
 test('trace cap writes exactly one truncation marker and execution still finishes', () => fixture(async (protocol, root, config) => {
   const content = Array.from({ length: 4096 }, () => ({ type: 'text', text: 'x'.repeat(16 * 1024) }));
   await protocol.observeTrace({ sessionId: 'private-key', isRoot: false, event: { type: 'user/message', data: { content } } });

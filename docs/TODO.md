@@ -12,7 +12,9 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 
   独立代码/HLD 评审通过。实际调用者为 TaskJobs 提交/恢复、loadTaskProfile/applyOverrides 和 Docker 配置边界；在原装配位置物化策略，未增加接口、策略层或运行依赖。控制平面隔离复制清单 smoke 独立 **1/1 通过**，PR #15 的配置/schema、循环守卫及相关测试与目标分支逐文件一致。`git diff --check` 与 tracked 文件冲突标记扫描通过。原 worktree 的 Git 元数据只读，合并与提交使用项目 `.cache/pr16-integration.git` 内的独立元数据；以 Git bundle 交付，原分支引用更新待父 Agent 执行。未推送，Linux task-base/control 镜像验收由父 Agent 执行。
 
-- [ ] 以 TDD 验证 `TaskTrace.observe()` 忽略非 append 工具结果替换事件，保留普通和 append 结果，单独提交修复并记录代码/HLD 双评审及最终验证。
+- [x] `TaskTrace.observe()` 在读取或删除调用关联前忽略非 append 工具结果替换事件。新增文件协议用例使用 `surfaceOp: { op: 'replace', startSeq: 17, endSeq: 17 }`，先复现多余 `tool_result`（`.cache/pr16-trace-surface-red.log`），再验证普通及显式 append 各记录一次、工具名与耗时有效、序号连续（`.cache/pr16-trace-surface-green.log`）。
+
+  最终验证（Windows / Node 24.18.0）：`npm run build` 零错误；指定五个文件 **170 项，169 通过、1 项 Linux 专用跳过、0 失败/取消**（`.cache/pr16-final-targeted.log`）；`npm run test:task-api` **323 项，322 通过、1 项 Unix 权限测试跳过、0 失败/取消**（`.cache/pr16-final-task-api.log`）。独立代码/HLD 评审均通过并各自复跑新用例 **1/1 通过**。实际调用链为 runDshTurn 全会话树通知 → TaskResultProtocol.observeTrace → TaskTrace.observe；进度与轨迹各自保留同等过滤，无需为单行判定增加模块或策略抽象。`git diff --check` 和 tracked 文件冲突标记扫描通过。未修改开发 `node_modules`，未推送或执行 Docker；父 Agent 仍需导入隔离提交并完成 Linux task-base/control 镜像验收。本机自动 SSH 签名引用的公钥不存在，两个隔离本地提交仅按命令关闭签名，未修改全局配置。
 
 ## 下一步 · DiOS 任务反馈与执行轨迹
 

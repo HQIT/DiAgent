@@ -95,6 +95,7 @@ export class TaskTrace {
         return emit('tool_call', { turn, step, call_id: callId, tool: name, arguments: args });
       }
       case 'tool/result': {
+        if (event.surfaceOp && event.surfaceOp !== 'append') return;
         const { turn, step, message, error, meta } = event.data;
         const id = sessionId + ':' + message.toolCallId;
         const call = this.#calls.get(id);
