@@ -129,7 +129,7 @@ export class TaskJobs {
     this.#artifactReaders.set(id, (this.#artifactReaders.get(id) ?? 0) + 1);
     const previous = this.#busy.get(id);
     const refreshed = (async () => {
-      await previous;
+      await previous?.catch(() => undefined);
       return this.#refresh(id);
     })();
     const result = refreshed.then(async record => {
@@ -595,10 +595,13 @@ export class TaskJobs {
   async #close(): Promise<void> {
     this.#closed = true;
     this.#updateSweep();
-    await this.#submissions;
-    await Promise.all([...this.#busy.values()].map(pending => pending.catch(() => undefined)));
-    await Promise.all([...this.#brokers.values()].map(broker => broker.close()));
-    this.#brokers.clear();
-    await this.#lock.release();
+    try {
+      await this.#submissions;
+      await Promise.all([...this.#busy.values()].map(pending => pending.catch(() => undefined)));
+      await Promise.all([...this.#brokers.values()].map(broker => broker.close()));
+      this.#brokers.clear();
+    } finally {
+      await this.#lock.release();
+    }
   }
 }

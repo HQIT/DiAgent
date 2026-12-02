@@ -77,7 +77,7 @@ if (import.meta.main) {
     else if (flag === '--dry-run') dryRun = true;
     else if (flag === '--root' || flag === '--max-age-hours') {
       const value = args[++index];
-      if (!value || value.startsWith('--')) throw new Error('Missing retention option value');
+      if (!value || !value.trim() || value.startsWith('--')) throw new Error('Missing retention option value');
       if (flag === '--root') root = value;
       else hours = Number(value);
     } else throw new Error('Unknown retention option');

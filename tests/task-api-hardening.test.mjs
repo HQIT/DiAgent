@@ -393,6 +393,8 @@ test('retention CLI validates arguments and prints one JSON summary', async t =>
   assert.notEqual(run([]).status, 0);
   assert.notEqual(run(['--max-age-hours', '-1']).status, 0);
   assert.notEqual(run(['--max-age-hours', 'Infinity']).status, 0);
+  assert.notEqual(run(['--max-age-hours', '   ']).status, 0);
+  assert.notEqual(run(['--root', '   ', '--max-age-hours', '0']).status, 0);
   const result = run(['--max-age-hours', '0', '--dry-run']);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { deleted: [], skipped: 0, idempotencyDeleted: 0 });
@@ -607,4 +609,79 @@ test('root lock ownership survives inode values that collide when rounded to Num
   await lock.release();
   stat.mock.restore(); lstat.mock.restore(); syncBuiltinESMExports();
   assert.equal(JSON.parse(await readFile(path, 'utf8')).started_at, 'replacement');
+});
+
+test('a rejected resume queued ahead of artifact reads does not fail the artifact read', async t => {
+  const fx = await apiFixture(t);
+  const job = await (await fx.submit()).json();
+  fx.docker.inspect = async () => ({ status: 'exited', exitCode: 0 });
+  await fx.jobs.get(job.id);
+  const statePath = join(fx.options.root, job.id, 'state.json');
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const originalReadFile = filesystem.readFile;
+  let blocked = false;
+  const readingState = t.mock.method(filesystem, 'readFile', async (target, ...args) => {
+    if (!blocked && target === statePath) {
+      blocked = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return originalReadFile(target, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { release.resolve(); readingState.mock.restore(); syncBuiltinESMExports(); });
+  const resumed = fx.jobs.resume(job.id, {});
+  await entered.promise;
+  const artifact = fx.jobs.readArtifacts(job.id, async () => 'verified');
+  release.resolve();
+  await assert.rejects(resumed, { status: 409 });
+  assert.equal(await artifact, 'verified');
+});
+
+test('root lock release ignores an empty replacement file on a different inode', async t => {
+  const root = await scratch(t);
+  const { TaskRootLock } = await import('../dist/task-api/root-lock.js');
+  const lock = new TaskRootLock(root);
+  const path = join(root, '.controller.lock');
+  await lock.acquire();
+  await rename(path, path + '.old');
+  await writeFile(path, '');
+  await lock.release();
+  assert.equal(await readFile(path, 'utf8'), '');
+});
+
+test('closing releases the root lock even when a task broker fails to close', async t => {
+  const dir = await scratch(t);
+  const profile = join(dir, 'profiles', 'reviewer');
+  await mkdir(profile, { recursive: true });
+  await writeFile(join(profile, 'agent-task.json'), JSON.stringify({ task: {}, models: { default_model: 'fixture', models: { fixture: { base_url: 'http://model/v1' } } } }));
+  await writeFile(join(dir, 'profiles', 'reviewer.control.json'), JSON.stringify({ allow_model_override: true }));
+  const { TaskJobs } = await import('../dist/task-api/jobs.js');
+  const broker = {
+    localGrant: 'grant',
+    usage: () => ({ model_requests: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }),
+    close: async () => { throw new Error('broker close failed'); },
+  };
+  const docker = { async start() {}, async inspect() { return { status: 'running' }; }, async stop() {}, async remove() {} };
+  const root = join(dir, 'jobs');
+  const jobs = new TaskJobs(root, join(dir, 'profiles'), docker, { brokerFactory: async () => broker });
+  await jobs.acquireLock();
+  await jobs.submit({ profile: 'reviewer', prompt: 'Review', files: {}, model: { provider: 'openai', model: 'gpt-test', base_url: 'https://model.example/v1', api_key: 'secret' } });
+  await assert.rejects(jobs.close(), /broker close failed/);
+  await assert.rejects(lstat(join(root, '.controller.lock')), { code: 'ENOENT' });
+});
+
+test('the CLI releases its root lock if binding the HTTP port fails', async t => {
+  const root = await scratch(t);
+  const blocker = createServer();
+  await new Promise(accept => blocker.listen(0, '127.0.0.1', accept));
+  t.after(() => new Promise(accept => blocker.close(accept)));
+  const port = blocker.address().port;
+  const result = spawnSync(process.execPath, [resolve('dist/task-api/server.js')], {
+    env: { ...process.env, DIAGENT_TASK_API_TOKEN: 'test-token', DIAGENT_TASK_IMAGE: 'test-image', DIAGENT_TASK_API_ROOT: root, DIAGENT_TASK_API_PORT: String(port), DIAGENT_TASK_API_HOST: '127.0.0.1' },
+    encoding: 'utf8', timeout: 5000, windowsHide: true,
+  });
+  assert.notEqual(result.status, 0);
+  await assert.rejects(lstat(join(root, '.controller.lock')), { code: 'ENOENT' });
 });

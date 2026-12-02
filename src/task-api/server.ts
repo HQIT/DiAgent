@@ -1,5 +1,6 @@
 /** 独立任务的宿主机 HTTP 入口。 */
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import { openArtifact, listArtifacts } from './artifacts.js';
@@ -207,4 +208,6 @@ if (import.meta.main) {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));
   server.listen(port, env.DIAGENT_TASK_API_HOST || '127.0.0.1');
+  try { await once(server, 'listening'); }
+  catch (error) { await jobs.close(); throw error; }
 }

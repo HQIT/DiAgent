@@ -68,7 +68,7 @@ export class TaskRootLock {
 
   /** 只释放本实例仍持有的 inode，重复关闭安全。 */
   async release(): Promise<void> {
-    await this.#acquiring;
+    await this.#acquiring?.catch(() => undefined);
     const handle = this.#handle;
     if (!handle) return;
     this.#handle = undefined;
@@ -76,8 +76,9 @@ export class TaskRootLock {
       const path = join(this.root, '.controller.lock');
       const actual = await lstat(path, { bigint: true });
       const held = await handle.stat({ bigint: true });
+      if (!actual.isFile() || actual.ino !== held.ino || actual.dev !== held.dev) return;
       const owner: unknown = JSON.parse(await readFile(path, 'utf8'));
-      if (actual.ino === held.ino && actual.dev === held.dev && isObject(owner) && owner.pid === process.pid && owner.started_at === this.#startedAt) await rm(path);
+      if (isObject(owner) && owner.pid === process.pid && owner.started_at === this.#startedAt) await rm(path);
     } catch (error) { if (!isMissingPath(error)) throw error; }
     finally { await handle.close(); }
   }

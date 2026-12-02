@@ -335,7 +335,7 @@ TaskRecord 示例：
 
 每个 HTTP 响应（含错误、SSE 和产物）都带 `X-Request-Id`。请求提供单个匹配 `^[A-Za-z0-9_.:-]{1,128}$` 的值时复用，否则生成 UUID。错误体继续使用 `{detail:string}`。非业务异常向 stderr 写单行 JSON：`{level:"error",event:"http_error",request_id,method,status:500,error_name}`，不包含异常消息、请求体、URL 查询、API token、模型密钥或 Webhook 鉴权头。
 
-孤儿恢复使用 `warn/reconcile_orphan` 与 `task_id`，容器清理失败使用 `warn/task_cleanup_failed` 与 `task_id`；损坏状态使用 `warn/task_state_corrupt`。关闭开始/完成使用 `info/control_plane_shutdown`、`signal` 和 `phase:start|complete`。日志只记录运行事实，不记录用户 prompt 或凭据。
+孤儿恢复使用 `warn/reconcile_orphan` 与 `task_id`，容器清理失败使用 `warn/task_cleanup_failed` 与 `task_id`；损坏状态使用 `warn/task_state_corrupt`，损坏幂等索引使用 `warn/submission_index_corrupt`。关闭开始/完成使用 `info/control_plane_shutdown`、`signal` 和 `phase:start|complete`。日志只记录运行事实，不记录用户 prompt 或凭据。
 
 ## 二进制上传
 
@@ -474,7 +474,7 @@ Content-Type: application/json; charset=utf-8
 | `401` | API Bearer 鉴权失败 |
 | `403` | 当前 profile 不再允许暂停、模型选择或原有预算/工具超出当前策略 |
 | `404` | 非法任务 UUID 或任务不存在 |
-| `409` | 非暂停状态、无有效检查点、未允许暂停的旧任务、镜像名/ID 改变或无法验证原 ID |
+| `409` | 非暂停状态、存在在途产物读取、无有效检查点、未允许暂停的旧任务、镜像名/ID 改变或无法验证原 ID |
 | `413` | 请求体超过 1 MiB |
 | `429` | 并发槽位已满 |
 | `500` / `503` | 部署策略无效、账本损坏、broker 被禁用，或控制器/Docker/旧容器清理暂不可用 |
