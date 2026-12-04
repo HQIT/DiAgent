@@ -1,7 +1,7 @@
 /** 回放两个独立 Task 进程使用同一个检查点。 */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, symlink, link } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -10,6 +10,23 @@ import { TaskResultProtocol, writeFailureResult } from '../dist/task/result-prot
 import { TaskConfigError } from '../dist/task/config.js';
 
 const exec = promisify(execFile);
+
+test('profile assembly configuration failure retains invalid_config and exit code two', async context => {
+  const { workspace, control } = await protocolFixture(context);
+  const configPath = join(workspace, 'task.json');
+  await writeFile(configPath, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:1/v1',
+  } } }, task: { task: 'Use a skill', workspace, skill_names: ['missing-skill'] } }));
+  await assert.rejects(exec(process.execPath, ['dist/task/main.js'], { env: { ...process.env,
+    TASK_CONFIG: configPath, OUTPUT_DIR: join(workspace, 'output'), DIAGENT_TASK_PROTOCOL_DIR: control,
+    DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_PAUSE_ON_LIMIT: 'false',
+    DIAGENT_TASK_MODEL_SOCKET: '', DIAGENT_TASK_MODEL_REFRESH_PATH: '',
+  } }), error => error.code === 2);
+  const result = JSON.parse(await readFile(join(control, 'result.json'), 'utf8'));
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error_code, 'invalid_config');
+  assert.equal(result.steps, 0);
+});
 
 async function protocolFixture(context) {
   await mkdir(resolve('.cache'), { recursive: true });
@@ -52,13 +69,19 @@ test('workspace output collects artifacts and tolerates a removed run directory'
   assert.deepEqual(JSON.parse(await readFile(join(control, 'result.json'), 'utf8')).artifacts, []);
 });
 
-for (const mode of ['isolated', 'deleted', 'blocked-text', 'failed-blocked-text', 'shell-deleted']) {
+for (const mode of ['isolated', 'deleted', 'blocked-text', 'failed-blocked-text', 'shell-deleted', 'linked-files', 'hardlinked-files', 'linked-directory']) {
   test(`main preserves protocol status and steps with ${mode} output`, {
-    timeout: 60_000, skip: mode === 'shell-deleted' && process.platform !== 'linux',
+    timeout: 60_000, skip: (mode === 'linked-files' && process.platform === 'win32') || (mode === 'shell-deleted' && process.platform !== 'linux'),
   }, async context => {
     const { workspace, control } = await protocolFixture(context);
     const outputDir = mode === 'isolated' ? control : join(workspace, 'output');
     const runDirectory = join(outputDir, 'run-task');
+    const victim = join(workspace, 'protected.txt');
+    const outside = join(workspace, 'outside');
+    await writeFile(victim, 'protected');
+    await mkdir(outside);
+    await writeFile(join(outside, 'task_result.txt'), 'protected');
+    await writeFile(join(outside, 'task.log'), 'protected');
     let requests = 0;
     let toolResults = '';
     const server = createServer(async (request, response) => {
@@ -66,6 +89,16 @@ for (const mode of ['isolated', 'deleted', 'blocked-text', 'failed-blocked-text'
       let raw = '';
       for await (const chunk of request) raw += chunk;
       toolResults = JSON.stringify(JSON.parse(raw).messages.filter(message => message.role === 'tool'));
+      if (mode === 'linked-files' || mode === 'hardlinked-files') {
+        await rm(join(runDirectory, 'task.log'));
+        const makeLink = mode === 'hardlinked-files' ? link : symlink;
+        await makeLink(victim, join(runDirectory, 'task_result.txt'));
+        await makeLink(victim, join(runDirectory, 'task.log'));
+      }
+      if (mode === 'linked-directory') {
+        await rm(runDirectory, { recursive: true });
+        await symlink(outside, runDirectory, process.platform === 'win32' ? 'junction' : 'dir');
+      }
       if (mode === 'deleted') await rm(runDirectory, { recursive: true, force: true });
       if (mode.includes('blocked-text')) {
         await mkdir(join(runDirectory, 'task_result.txt'), { recursive: true });
@@ -106,7 +139,10 @@ for (const mode of ['isolated', 'deleted', 'blocked-text', 'failed-blocked-text'
       assert.match(await readFile(join(runDirectory, 'task.log'), 'utf8'), /complete/);
     }
     if (mode === 'shell-deleted') assert.match(toolResults, /exit_code: 0/);
-    if (mode === 'isolated') assert.deepEqual(await readdir(workspace), ['task.json']);
+    assert.equal(await readFile(victim, 'utf8'), 'protected');
+    assert.equal(await readFile(join(outside, 'task_result.txt'), 'utf8'), 'protected');
+    assert.equal(await readFile(join(outside, 'task.log'), 'utf8'), 'protected');
+    if (mode === 'isolated') assert.deepEqual(await readdir(workspace), ['outside', 'protected.txt', 'task.json']);
   });
 }
 
@@ -145,7 +181,7 @@ test('a config failure publishes a stable result code', async () => {
   }
 });
 
-test('fail mode stops before a second upstream request and publishes step_limit', { timeout: 60_000 }, async context => {
+for (const mode of ['fail', 'pause']) test(`${mode} mode stops before a second upstream request`, { timeout: 60_000 }, async context => {
   await mkdir(resolve('.cache'), { recursive: true });
   const directory = await mkdtemp(resolve('.cache/protocol-step-limit-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -172,17 +208,20 @@ test('fail mode stops before a second upstream request and publishes step_limit'
   const configPath = join(directory, 'task.json');
   await writeFile(configPath, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
     provider: 'openai', model: 'fixture-model', base_url: `http://127.0.0.1:${server.address().port}/v1`,
-  } } }, task: { task: 'Read input', workspace, recursion_limit: 1, on_step_limit: 'fail' } }));
-  await assert.rejects(exec(process.execPath, ['--disable-sigusr1', 'dist/task/main.js'], { timeout: 50_000, env: {
+  } } }, task: { task: 'Read input', workspace, recursion_limit: 1, on_step_limit: mode,
+    ...(mode === 'pause' ? { tool_selection: { tool_ids: [] } } : {}) } }));
+  const execution = exec(process.execPath, ['--disable-sigusr1', 'dist/task/main.js'], { timeout: 50_000, env: {
     ...process.env, TASK_CONFIG: configPath, OUTPUT_DIR: join(workspace, 'output'), TRIGGER_MODE: 'once',
     DIAGENT_TASK_PROTOCOL_DIR: control, DIAGENT_TASK_PAUSE_ON_LIMIT: 'true', DIAGENT_TASK_RESUME_SESSION: '',
     DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_TIMEOUT_MS: '40000',
     DIAGENT_TASK_MODEL_SOCKET: '', DIAGENT_TASK_MODEL_REFRESH_PATH: '',
-  } }), error => error.code === 1);
+  } });
+  if (mode === 'fail') await assert.rejects(execution, error => error.code === 1);
+  else await execution;
   const result = JSON.parse(await readFile(join(control, 'result.json'), 'utf8'));
   assert.equal(requests.length, 1);
-  assert.equal(result.status, 'failed');
-  assert.equal(result.error_code, 'step_limit');
+  assert.equal(result.status, mode === 'pause' ? 'paused' : 'failed');
+  assert.equal(result.error_code, mode === 'pause' ? undefined : 'step_limit');
 });
 
 test('pauses before a new model request and restores the completed shell result', {

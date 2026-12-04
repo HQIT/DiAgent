@@ -1,6 +1,7 @@
 /** 拦截 Shell 中可确定的根目录删除；动态脚本的隔离仍由内核沙箱负责。 */
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-tools';
+import type {} from '@deepseek-ai/dsh-working-directory';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 export const name = 'diagent-shell-guard';
@@ -163,8 +164,11 @@ export function apply(ctx: Context, config: { workspace: string; protectedRoots?
     if (!execution.arguments || typeof execution.arguments !== 'object' || Array.isArray(execution.arguments)) return next();
     const { command, cwd, workdir } = execution.arguments as Record<string, unknown>;
     if (typeof command !== 'string') return next();
-    const directory = typeof cwd === 'string' ? cwd : typeof workdir === 'string' ? workdir : workspace;
-    let directories = [resolve(workspace, directory)];
+    // 与 Bash 共用会话目录恢复规则；无 Agent 的调用仍以任务工作区为基准。
+    const service = execution.agent?.ctx.get('workingDirectory');
+    const effective = service && execution.agent ? await service.ensure(execution.agent, execution.signal) : workspace;
+    const directory = typeof cwd === 'string' && cwd ? cwd : typeof workdir === 'string' ? workdir : effective;
+    let directories = [resolve(effective, directory)];
     let parentDirectories = directories;
     let uncertainCwd = false;
     let parentUncertainCwd = false;

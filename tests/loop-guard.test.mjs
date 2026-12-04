@@ -318,9 +318,9 @@ test('changing either ping-pong output resets the alternating streak', async () 
   assert.equal(results[7].additionalContexts.length, 1);
 });
 
-for (const mode of ['recover', 'stubborn', 'parallel-denials', 'progress-first', 'progress-last']) {
+for (const mode of ['recover', 'stubborn', 'parallel-denials', 'progress-first', 'progress-last', 'limit-collision', 'limit-collision-uncheckpointed']) {
 test(`real DSH loop guard: ${mode}`, { timeout: 60_000 }, async context => {
-  const stubborn = ['stubborn', 'parallel-denials'].includes(mode);
+  const stubborn = ['stubborn', 'parallel-denials'].includes(mode) || mode.startsWith('limit-collision');
   const mixed = mode.startsWith('progress-');
   const mixedStep = mode === 'progress-first' ? 4 : 5;
   await mkdir(resolve('.cache'), { recursive: true });
@@ -361,11 +361,12 @@ test(`real DSH loop guard: ${mode}`, { timeout: 60_000 }, async context => {
   await writeFile(configPath, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
     provider: 'openai', model: 'fixture', base_url: `http://127.0.0.1:${server.address().port}/v1`,
   } } }, task: { task: 'Inspect inputs', workspace: directory,
+    ...(mode.startsWith('limit-collision') ? { recursion_limit: 6 } : {}),
     ...(mode === 'progress-first' ? { max_parallel_tools: 1 } : {}),
     ...(stubborn || mixed ? { loop_guard: { max_consecutive_denies: mixed ? 1 : 2 } } : {}) } }));
   const config = await loadTaskConfig({ TASK_CONFIG: configPath, DIAGENT_ENABLE_DIOS_EVENTS: 'false' });
   const turnEvents = [];
-  const turn = runDshTask(config, directory, AbortSignal.timeout(50_000), () => {}, {
+  const turn = runDshTask(config, directory, AbortSignal.timeout(50_000), () => {}, mode.endsWith('uncheckpointed') ? undefined : {
     home: join(directory, 'home'), sessionId: '11111111-1111-1111-1111-111111111111',
     resume: false, budgetMarker: join(directory, 'limit'),
   }, event => { if (event.type === 'turn/end') turnEvents.push(event); });

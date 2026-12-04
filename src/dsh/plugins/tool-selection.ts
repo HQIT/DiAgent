@@ -32,6 +32,8 @@ export function apply(ctx: Context, config: ToolSelection): void {
       return;
     }
     const discovered = registered.filter(name => prefixes.some(prefix => name.startsWith(prefix)));
-    agent.ctx.tools.restrict({ allow: [...config.toolIds.filter(id => id !== 'mcp'), ...discovered] });
+    const selected = config.toolIds.filter(id => id !== 'mcp'
+      && (!id.startsWith('mcp__') || registered.includes(id)));
+    agent.ctx.tools.restrict({ allow: [...selected, ...discovered] });
   }, { global: true });
 }

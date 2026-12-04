@@ -35,10 +35,10 @@ function chatChunk(identity: ChatCompletionIdentity, delta: object, finishReason
 }
 
 /** 读入有大小限制的 JSON。执行期间断开连接或超时会取消 DSH。 */
-async function handleChat(request: IncomingMessage, response: ServerResponse, env: NodeJS.ProcessEnv, sessions: LegacySessions, timeoutMs: number): Promise<void> {
+async function handleChat(request: IncomingMessage, response: ServerResponse, env: NodeJS.ProcessEnv, sessions: LegacySessions, timeoutMs: number, shutdown: AbortSignal): Promise<void> {
   const disconnected = new AbortController();
   response.once('close', () => disconnected.abort());
-  let signal = disconnected.signal;
+  let signal = AbortSignal.any([disconnected.signal, shutdown]);
   try {
     let size = 0;
     const chunks: Buffer[] = [];
@@ -62,7 +62,8 @@ async function handleChat(request: IncomingMessage, response: ServerResponse, en
     const [path, query] = (request.url ?? '').split('?', 2);
     const event = path === '/v1/events' ? legacyEventChat(input) : undefined;
     if (event) input = { messages: event.messages, model: new URLSearchParams(query).get('model') ?? undefined };
-    signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(timeoutMs)]);
+    signal = AbortSignal.any([disconnected.signal, shutdown, AbortSignal.timeout(timeoutMs)]);
+    signal.throwIfAborted();
     const isStreaming = typeof input === 'object' && input !== null && 'stream' in input && input.stream === true;
     const modelGrant = requestGrant(request);
     const sessionId = legacySessionId(input);
@@ -107,8 +108,10 @@ async function handleChat(request: IncomingMessage, response: ServerResponse, en
   } catch (error) {
     if (response.destroyed) return;
     if (response.headersSent) {
-      const detail = signal.aborted ? 'Chat execution timed out' : 'DSH chat execution failed';
+      const detail = shutdown.aborted ? 'Chat service is shutting down' : signal.aborted ? 'Chat execution timed out' : 'DSH chat execution failed';
       response.end('data: ' + JSON.stringify({ error: detail }) + '\n\n');
+    } else if (shutdown.aborted) {
+      sendJson(response, 503, { detail: 'Chat service is shutting down' });
     } else if (error instanceof ChatRequestError) {
       sendJson(response, error.status, { detail: error.message });
     } else if (signal.aborted) {
@@ -119,7 +122,7 @@ async function handleChat(request: IncomingMessage, response: ServerResponse, en
   }
 }
 
-async function handleTools(response: ServerResponse, env: NodeJS.ProcessEnv): Promise<void> {
+async function handleTools(response: ServerResponse, env: NodeJS.ProcessEnv, shutdown: AbortSignal): Promise<void> {
   if (env.DIAGENT_MODEL_PROXY_URL) {
     sendJson(response, 403, { detail: 'Managed model proxy mode requires the host MCP catalog' });
     return;
@@ -127,8 +130,9 @@ async function handleTools(response: ServerResponse, env: NodeJS.ProcessEnv): Pr
   const disconnected = new AbortController();
   response.once('close', () => disconnected.abort());
   try {
-    const connections = await standaloneMcpConnections(env, disconnected.signal);
-    const tools = (await discoverLegacyTools(connections, disconnected.signal)).map(entry => entry.tool);
+    const signal = AbortSignal.any([disconnected.signal, shutdown]);
+    const connections = await standaloneMcpConnections(env, signal);
+    const tools = (await discoverLegacyTools(connections, signal)).map(entry => entry.tool);
     if (!response.destroyed) {
       response.setHeader('Cache-Control', 'no-store');
       sendJson(response, 200, { tools, total: tools.length });
@@ -177,32 +181,66 @@ async function handleSessions(request: IncomingMessage, response: ServerResponse
   sendJson(response, 404, { detail: 'Session not found' });
 }
 
-/** 创建尚未监听的 HTTP 服务，部署入口负责选择绑定地址。 */
-export function createServiceServer(env: NodeJS.ProcessEnv = process.env): Server {
+export interface ServiceServer extends Server {
+  /** 停止接入、取消活动请求并等待清理；到期强制关闭残留连接，多次调用共享同一结果。 */
+  shutdown(timeoutMs?: number): Promise<void>;
+}
+
+/** 创建尚未监听的 HTTP 服务，部署入口负责监听和信号处理。 */
+export function createServiceServer(env: NodeJS.ProcessEnv = process.env): ServiceServer {
   const timeoutMs = positiveInteger(env.DIAGENT_CHAT_TIMEOUT_MS, 'DIAGENT_CHAT_TIMEOUT_MS', 290_000, 2_147_483_647);
   const sessions = new LegacySessions(env);
-  return createServer((request, response) => {
+  const stop = new AbortController();
+  const active = new Set<Promise<void>>();
+  const track = (operation: Promise<void>, response: ServerResponse) => {
+    const settled = operation.catch(error => { response.destroy(error instanceof Error ? error : undefined); });
+    active.add(settled);
+    void settled.then(() => active.delete(settled));
+  };
+  const server = createServer((request, response) => {
+    if (stop.signal.aborted) {
+      response.setHeader('Connection', 'close');
+      sendJson(response, 503, { detail: 'Chat service is shutting down' });
+      return;
+    }
     if (request.method === 'GET' && request.url === '/health') {
       response.writeHead(200, { 'Content-Type': 'application/json' });
       response.end('{"status":"healthy"}');
       return;
     }
     if (request.method === 'POST' && (request.url === '/v1/chat/completions' || request.url?.split('?')[0] === '/v1/events')) {
-      void handleChat(request, response, env, sessions, timeoutMs);
+      track(handleChat(request, response, env, sessions, timeoutMs, stop.signal), response);
       return;
     }
     if (request.method === 'GET' && request.url?.split('?')[0] === '/v1/tools') {
-      void handleTools(response, env);
+      track(handleTools(response, env, stop.signal), response);
       return;
     }
     if (/^\/v1\/sessions(?:[/?]|$)/.test(request.url ?? '')) {
-      void handleSessions(request, response, env, sessions);
+      track(handleSessions(request, response, env, sessions), response);
       return;
     }
 
     response.writeHead(404, { 'Content-Type': 'application/json' });
     response.end('{"detail":"Not Found"}');
   });
+  let pending: Promise<void> | undefined;
+  return Object.assign(server, { shutdown(cleanupTimeoutMs = 5_000): Promise<void> {
+    return pending ??= (async () => {
+      const closed = new Promise<void>((resolve, reject) => server.close(error => {
+        if (error && (error as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') reject(error);
+        else resolve();
+      }));
+      stop.abort(new Error('Service shutting down'));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, cleanupTimeoutMs); });
+      try { await Promise.race([Promise.all([closed, Promise.allSettled([...active])]), deadline]); }
+      finally {
+        clearTimeout(timer);
+        server.closeAllConnections();
+      }
+    })();
+  }, [Symbol.asyncDispose](): Promise<void> { return this.shutdown(); } });
 }
 
 function positiveInteger(value: string | undefined, field: string, fallback: number, maximum: number): number {
@@ -222,5 +260,9 @@ export function serviceListenAddress(env: NodeJS.ProcessEnv = process.env): { ho
 
 if (import.meta.main) {
   const { host, port } = serviceListenAddress();
-  createServiceServer().listen(port, host);
+  const server = createServiceServer();
+  const shutdown = () => { void server.shutdown().then(() => process.exit(0), () => process.exit(1)); };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  server.listen(port, host);
 }

@@ -130,7 +130,6 @@ export async function runDshTurn(
         const idle = harness.client.request('session/wait', { sessionId });
         // wait 响应与最后一帧走不同的读取路径，等已入队的终态完成投递。
         const finished = idle.then(() => delay(1000, null));
-        let steps = 0;
         let startedRootStep = false;
         let reply = '';
         let reason: string | undefined;
@@ -142,10 +141,7 @@ export async function runDshTurn(
 
           const event = validatedSessionEvent(notification.params.event);
           await onTraceEvent?.({ sessionId: String(notification.params.sessionId), isRoot: notification.params.sessionId === sessionId, event });
-          if (event.type === 'step/start') {
-            steps += 1;
-            if (!checkpoint && steps > config.stepLimit) throw new Error('Task exceeded its configured step limit');
-          }
+          // 请求前插件决定预算和循环熔断的优先级，父进程必须读到其终态。
           log('[dsh] ' + event.type);
           if (notification.params.sessionId !== sessionId) continue;
           await onTaskEvent?.(event);
@@ -170,6 +166,7 @@ export async function runDshTurn(
         await idle;
         signal.throwIfAborted();
         if (reason !== 'completed') {
+          if (!checkpoint && errorCode === 'DIAGENT_STEP_LIMIT') throw new Error('Task exceeded its configured step limit');
           throw new DshTurnError(reason ?? 'missing turn end', errorCode);
         }
         return reply;

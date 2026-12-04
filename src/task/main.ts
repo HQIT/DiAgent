@@ -1,25 +1,24 @@
 /** 一次性任务命令入口。调度器通过结果文件和进程退出码回收执行状态。 */
-import { appendFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadTaskConfig, TaskConfigError } from './config.js';
 import { DshTurnError, runDshTask } from '../dsh/task-runtime.js';
 import { TaskResultProtocol, writeFailureResult } from './result-protocol.js';
+import { writeTextCopy } from './text-copy.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 /** 文本副本写入失败只报告诊断，协议终态仍由执行结果决定。 */
-async function writeTaskFiles(runDirectory: string, logPath: string, log: string, resultPath?: string, result?: string): Promise<void> {
+async function writeTaskFiles(outputDir: string, logPath: string, log: string, resultPath?: string, result?: string): Promise<void> {
   try {
-    await mkdir(runDirectory, { recursive: true });
-    if (resultPath !== undefined) await writeFile(resultPath, result ?? '', 'utf8');
+    if (resultPath !== undefined) await writeTextCopy(outputDir, resultPath, result ?? '', false);
   } catch {
     console.error('[error] Could not write task result text');
   }
   try {
-    await mkdir(runDirectory, { recursive: true });
-    await appendFile(logPath, log);
+    await writeTextCopy(outputDir, logPath, log, true);
   } catch {
     console.error('[error] Could not append task log');
   }
@@ -39,7 +38,7 @@ async function main(): Promise<void> {
   const runDirectory = protocol?.runDirectory ?? await mkdtemp(join(config.outputDir, 'run-'));
   const logPath = join(runDirectory, config.logFile);
   const resultPath = join(runDirectory, config.resultFile);
-  await writeFile(logPath, '[start] DSH task\n');
+  await writeTaskFiles(config.outputDir, logPath, '[start] DSH task\n');
   process.stdout.write('[start] DSH task output: ' + runDirectory + '\n');
 
   const stop = new AbortController();
@@ -56,7 +55,7 @@ async function main(): Promise<void> {
       { traceStreamTokens: protocol?.traceStreamTokens, onTraceEvent: protocol?.observeTrace, sessionId: protocol?.traceSessionId },
     );
     signal.throwIfAborted();
-    await writeTaskFiles(runDirectory, logPath, [...events, '[complete] Task completed', ''].join('\n'), resultPath, result);
+    await writeTaskFiles(config.outputDir, logPath, [...events, '[complete] Task completed', ''].join('\n'), resultPath, result);
     await protocol?.finish('completed', config, result);
     process.stdout.write('[complete] ' + resultPath + '\n');
   } catch (error) {
@@ -64,14 +63,14 @@ async function main(): Promise<void> {
         && error.code !== 'DIAGENT_LOOP_GUARD'
         && await protocol.pausedAt(config.stepLimit)) {
       await protocol.finish('paused', config);
-      await writeTaskFiles(runDirectory, logPath, [...events, '[pause] Task reached its step limit', ''].join('\n'));
+      await writeTaskFiles(config.outputDir, logPath, [...events, '[pause] Task reached its step limit', ''].join('\n'));
       return;
     }
     const detail = errorMessage(signal.aborted ? signal.reason : error);
     const message = detail.replaceAll(config.model.apiKey, '[redacted]');
-    await writeTaskFiles(runDirectory, logPath, [...events, '[error] ' + message, ''].join('\n'),
+    await writeTaskFiles(config.outputDir, logPath, [...events, '[error] ' + message, ''].join('\n'),
       resultPath, '任务执行失败：' + message + '\n');
-    const code = signal.aborted
+    const code = error instanceof TaskConfigError ? 'invalid_config' : signal.aborted
       ? signal.reason instanceof Error && signal.reason.name === 'TimeoutError' ? 'timeout' : 'interrupted'
       : error instanceof DshTurnError && error.code === 'DIAGENT_LOOP_GUARD' ? 'loop_detected'
       : detail === 'Task exceeded its configured step limit'

@@ -1,6 +1,8 @@
 /** 通过文件协议验证全会话树轨迹与进度兼容性。 */
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { mock } from 'node:test';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdtemp, mkdir, readFile, rm, writeFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
@@ -9,6 +11,7 @@ import { runDshTask } from '../dist/dsh/task-runtime.js';
 import { writeTaskProfile } from '../dist/dsh/profile.js';
 import { apply } from '../dist/dsh/plugins/task-trace-stream.js';
 import { TaskResultProtocol } from '../dist/task/result-protocol.js';
+import { TaskTrace } from '../dist/task/trace.js';
 
 async function fixture(run, env = {}) {
   await mkdir('.cache', { recursive: true });
@@ -18,6 +21,63 @@ async function fixture(run, env = {}) {
   finally { await rm(root, { recursive: true, force: true }); }
 }
 const lines = async (root, name = 'trace') => (await readFile(join(root, name + '.ndjson'), 'utf8')).trim().split('\n').map(JSON.parse);
+
+for (const code of ['EACCES', 'ENOSPC']) test(`trace ${code} does not reject execution or erase observed steps`, () => fixture(async (protocol, root, config) => {
+  const append = fs.appendFile;
+  const failure = mock.method(fs, 'appendFile', async (file, ...args) => {
+    if (String(file).endsWith('trace.ndjson')) throw Object.assign(new Error('fixture trace failure'), { code });
+    return append(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const event = { type: 'step/start', data: { turn: 1, step: 1 } };
+    await protocol.observeTrace({ sessionId: 'root', isRoot: true, event });
+    await protocol.observe(event);
+    await protocol.observeTrace({ sessionId: 'root', isRoot: true, event });
+    await protocol.finish('completed', config, 'done');
+    const result = JSON.parse(await readFile(join(root, 'result.json'), 'utf8'));
+    assert.equal(result.status, 'completed');
+    assert.equal(result.steps, 1);
+  } finally { failure.mock.restore(); syncBuiltinESMExports(); }
+}));
+
+test('trace initialization write failure disables optional tracing', () => fixture(async (_protocol, root) => {
+  const trace = new TaskTrace(root, 'full', 'private-key');
+  await trace.open('root', true);
+  await trace.write('root', true, 'finished', {});
+}));
+
+test('trace redacts secrets split across token deltas and raw stream chunks', () => fixture(async (protocol, root, config) => {
+  const delta = (sessionId, kind, text) => protocol.observeTrace({ sessionId, isRoot: sessionId === 'root',
+    event: { type: 'plugin:diagent/task-trace-delta', ignorable: true, data: { kind, text } } });
+  await delta('root', 'text', 'safe pri');
+  await delta('child', 'text', 'child: ');
+  await delta('root', 'reasoning', 'reason: pri');
+  await delta('root', 'text', 'vate-');
+  await delta('root', 'reasoning', 'vate-key done');
+  await delta('root', 'text', 'key reply');
+  await delta('child', 'text', 'pri');
+  await delta('child', 'text', 'vate-key done');
+  await delta('root', 'text', ' partial pri');
+  await protocol.observeTrace({ sessionId: 'root', isRoot: true, event: { type: 'assistant/attempt', data: {
+    turn: 1, step: 1, stream: [
+      { type: 'text-chunks', index: 0, time0: 1, texts: ['pri', 'vate-'], dt: [1] },
+      { type: 'chunk', time: 3, chunk: { type: 'text-delta', index: 0, text: 'key' } },
+      { type: 'tool-call-chunks', index: 1, id: 'call', time0: 1, args: ['pri', 'vate-'], dt: [1] },
+      { type: 'chunk', time: 3, chunk: { type: 'tool-call-delta', index: 1, argumentsDelta: 'key' } },
+    ],
+  } } });
+  await protocol.observeTrace({ sessionId: 'root', isRoot: true, event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } });
+  await protocol.finish('completed', config, 'done');
+  const trace = await lines(root);
+  const tokens = (sessionId, kind) => trace.filter(row => row.type === 'assistant_delta' && row.session_id === sessionId && row.data.kind === kind).map(row => row.data.text).join('');
+  assert.equal(tokens('root', 'text'), 'safe [redacted] reply partial pri');
+  assert.equal(tokens('root', 'reasoning'), 'reason: [redacted] done');
+  assert.equal(tokens('child', 'text'), 'child: [redacted] done');
+  const stream = trace.find(row => row.type === 'assistant_attempt').data.stream;
+  assert.equal(stream.flatMap(row => row.texts ?? [row.chunk?.text ?? '']).join(''), '[redacted]');
+  assert.equal(stream.flatMap(row => row.args ?? [row.chunk?.argumentsDelta ?? '']).join(''), '[redacted]');
+}, { DIAGENT_TASK_TRACE_LEVEL: 'full', DIAGENT_TASK_TRACE_STREAM_TOKENS: 'true' }));
 
 test('standard trace records child steps and redacts output without changing progress', () => fixture(async (protocol, root, config) => {
   await protocol.observeTrace({ sessionId: 'child', isRoot: false, event: { type: 'step/start', data: { turn: 1, step: 1 } } });

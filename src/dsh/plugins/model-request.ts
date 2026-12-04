@@ -2,7 +2,7 @@
 import { writeFile } from 'node:fs/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-agent';
-import { HarnessError } from '@deepseek-ai/dsh-llm';
+import { HarnessError, LlmError } from '@deepseek-ai/dsh-llm';
 
 export const name = 'diagent-model-request';
 export const inject = ['agents'];
@@ -15,8 +15,9 @@ export function apply(ctx: Context, config: {
   ctx.on('agent/request', async ({ step }, next) => {
     if (config.stepLimit !== undefined && step > config.stepLimit) {
       if (config.budgetMarker) await writeFile(config.budgetMarker, String(step));
-      throw new HarnessError(config.limitMessage ?? (config.budgetMarker
+      const error = new HarnessError(config.limitMessage ?? (config.budgetMarker
         ? 'Task exceeded its configured step limit' : 'Chat exceeded its configured step limit'), 'DIAGENT_STEP_LIMIT');
+      throw LlmError.fromFailure(error, { cause: error });
     }
     return { ...await next(), ...(config.temperature === undefined ? {} : { temperature: config.temperature }) };
   }, { global: true });

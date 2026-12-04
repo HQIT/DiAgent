@@ -306,7 +306,7 @@ export async function completeChat(
   const workspace = resolve(env.AGENT_WORKSPACE || 'workspace');
   const requestedModel = typeof request.model === 'string' ? request.model : undefined;
   const { model, mcpPlugins: grantedMcpPlugins } = await resolveChatModel(requestedModel, env, workspace, hasShell, grant, signal);
-  const standaloneConnections = !env.DIAGENT_MODEL_PROXY_URL && (hasShell || legacyNames.length)
+  const standaloneConnections = hasShell || (!env.DIAGENT_MODEL_PROXY_URL && legacyNames.length)
     ? await standaloneMcpConnections(env, signal) : [];
   if (hasShell && hasLocalMcpCredentials(standaloneConnections)) {
     throw new ChatRequestError('shell is unavailable with locally configured MCP connection credentials');

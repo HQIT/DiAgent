@@ -1,6 +1,7 @@
 /** 通过工具边界验证 Shell 删除策略，不执行被检查的命令。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { resolve } from 'node:path';
 import { apply, inject, name } from '../dist/dsh/plugins/shell-guard.js';
 
 function guard(config = {}) {
@@ -54,6 +55,16 @@ test('cwd and workdir resolve relative protected paths', async () => {
   assert.equal((await guard()('rm -f data.txt', { workdir: '/inputs' })).kind, 'deny');
   assert.equal((await guard()('rm -rf ../workspace', { cwd: '/tmp' })).kind, 'deny');
   assert.equal((await guard()('rm -rf work', { cwd: '/tmp' })).kind, 'allow');
+});
+
+test('relative deletion uses the agent effective directory and per-call cwd override', async () => {
+  const agent = { ctx: { get: () => ({ ensure: async () => resolve('/inputs') }) } };
+  const check = guard();
+  assert.equal((await check('rm -f data.txt', {}, { agent })).kind, 'deny');
+  assert.equal((await check('rm -f data.txt', { cwd: '../inputs' }, { agent })).kind, 'deny');
+  assert.equal((await check('rm -f data.txt', { cwd: '/tmp' }, { agent })).kind, 'allow');
+  const nested = { ctx: { get: () => ({ ensure: async () => resolve('/workspace/scratch') }) } };
+  assert.equal((await check('rm -rf .', {}, { agent: nested })).kind, 'allow');
 });
 
 for (const target of ['.', './', './//', '*', '*/', './*', './*/', '$PWD', '$PWD/', '${PWD}', '${PWD}///', '$(pwd)', '$(pwd)/']) {

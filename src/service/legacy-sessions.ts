@@ -4,6 +4,7 @@ import { ChatRequestError } from './chat.js';
 
 interface Session {
   messages: ChatHistoryMessage[];
+  bytes: number;
   created: number;
   last_access: number;
 }
@@ -29,16 +30,20 @@ export function withSessionHistory(input: object, history: ChatHistoryMessage[])
   return { ...input, messages: [...input.messages.filter(isSystem), ...history, ...input.messages.filter(message => !isSystem(message))] };
 }
 
-/** 按旧配置限制消息数和 TTL，每个服务实例持有自己的历史。 */
+/** 按消息数、UTF-8 字节预算和 TTL 限制历史，每个服务实例独立存储。 */
 export class LegacySessions {
   private readonly entries = new Map<string, Session>();
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly ttl: number;
   private readonly maxMessages: number;
+  private readonly maxHistoryBytes: number;
+  private readonly maxTotalBytes: number;
 
   constructor(env: NodeJS.ProcessEnv) {
     this.ttl = positiveSetting(env.SESSION_TTL, 86_400);
     this.maxMessages = positiveSetting(env.MAX_HISTORY_MESSAGES, 50);
+    this.maxHistoryBytes = positiveSetting(env.MAX_HISTORY_BYTES, 1024 * 1024);
+    this.maxTotalBytes = positiveSetting(env.MAX_TOTAL_HISTORY_BYTES, 32 * 1024 * 1024);
   }
 
   /** 同一会话中的请求和删除按到达顺序执行，失败不会阻塞后续请求。 */
@@ -61,7 +66,7 @@ export class LegacySessions {
     this.entries.delete(id);
     entry.last_access = Date.now() / 1000;
     this.entries.set(id, entry);
-    return entry.messages;
+    return entry.messages.map(message => ({ ...message }));
   }
 
   /** 保存一轮成功完成的对话，按旧上限淘汰最久未访问的会话。 */
@@ -69,9 +74,12 @@ export class LegacySessions {
     const now = Date.now() / 1000;
     const created = this.entries.get(id)?.created ?? now;
     this.entries.delete(id);
-    this.entries.set(id, { messages: [...history, ...messages].slice(-this.maxMessages), created, last_access: now });
+    const retained = [...history, ...messages].slice(-this.maxMessages).map(message => ({ ...message }));
+    const limit = Math.min(this.maxHistoryBytes, this.maxTotalBytes);
+    while (retained.length && Buffer.byteLength(JSON.stringify(retained)) > limit) retained.shift();
+    if (retained.length) this.entries.set(id, { messages: retained, bytes: Buffer.byteLength(JSON.stringify(retained)), created, last_access: now });
     this.sweep();
-    if (this.entries.size > 200) {
+    while (this.entries.size > 200 || Array.from(this.entries.values()).reduce((sum, entry) => sum + entry.bytes, 0) > this.maxTotalBytes) {
       const oldest = this.entries.keys().next();
       if (!oldest.done) this.entries.delete(oldest.value);
     }

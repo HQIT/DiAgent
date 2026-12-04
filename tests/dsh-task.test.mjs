@@ -14,8 +14,24 @@ import { loadTaskConfig, parseModelConfig, TaskConfigError } from '../dist/task/
 import { openTaskModelBridge } from '../dist/task/model-bridge.js';
 import * as modelBridge from '../dist/task/model-bridge.js';
 import { assertProfile } from './profile-contract.mjs';
+import { apply as selectTools } from '../dist/dsh/plugins/tool-selection.js';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
+
+test('explicit MCP candidates only restrict tools registered by heterogeneous servers', () => {
+  const registered = ['read', 'mcp__a__lookup', 'mcp__b__search'];
+  let created;
+  let allowed;
+  selectTools({ tools: { definitions: () => registered.map(name => ({ name })) },
+    on: (_event, callback) => { created = callback; } }, {
+    toolIds: ['mcp', 'read', 'mcp__a__lookup', 'mcp__b__lookup'],
+  });
+  created({ agent: { ctx: { tools: { restrict: ({ allow }) => {
+    assert.ok(allow.every(name => registered.includes(name)), 'restrict rejects nonexistent tool names');
+    allowed = allow;
+  } } } } });
+  assert.deepEqual(allowed, ['read', 'mcp__a__lookup']);
+});
 
 for (const token of ['eyJhbGci.test.signature', '14e4eebd-2ba9-498b-9073-035b7831a825',
   'sk-host-key', 'a'.repeat(43), 'a'.repeat(2048), 'base64+/==', 'safe._~+/-']) {
@@ -853,6 +869,17 @@ test('DSH task preserves the input, MCP and result contract with DiOS events dis
     });
     assert.equal(explicitMcp.code, 0, explicitMcp.output);
     assert.deepEqual(modelRequests[managedRequestIndex].tools.map(tool => tool.function.name), ['mcp__smoke__lookup']);
+
+    await writeFile(join(workspace, 'heterogeneous-mcp.json'), JSON.stringify({
+      smoke: { transport: 'streamable_http', url: baseURL + '/mcp' },
+      other: { transport: 'streamable_http', url: baseURL + '/mcp-beta' },
+    }));
+    const heterogeneousIndex = modelRequests.length;
+    const heterogeneous = await run('selected-mcp', 'heterogeneous', 'heterogeneous-mcp.json', {
+      tool_selection: { tool_ids: ['mcp'] }, tools: ['lookup'],
+    });
+    assert.equal(heterogeneous.code, 0, heterogeneous.output);
+    assert.deepEqual(modelRequests[heterogeneousIndex].tools.map(tool => tool.function.name), ['mcp__smoke__lookup']);
 
     const ambiguous = await run('selected-mcp', 'ambiguous', 'mcp.json', { tools: ['lookup_000000000000'] });
     assert.notEqual(ambiguous.code, 0);

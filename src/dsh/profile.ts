@@ -282,12 +282,13 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
       readOnlyRoots: [...new Set([...authorizedSkillReadRoots, ...(config.extraSkillRoots ?? []), ...(config.readOnlyPaths ?? [])])],
     }));
   }
+  // 循环熔断先于预算检查，确保同一步的终态原因稳定。
+  if (config.loopGuard?.enabled !== false) plugins.push(localPlugin('loop-guard', config.loopGuard ?? {}));
   plugins.push(localPlugin('model-request', {
     temperature: config.temperature,
     stepLimit: config.stepLimit, limitMessage: 'Task exceeded its configured step limit',
     ...(budgetMarker ? { budgetMarker } : {}),
   }));
-  if (config.loopGuard?.enabled !== false) plugins.push(localPlugin('loop-guard', config.loopGuard ?? {}));
   let selectedMcpTools: string[] | undefined;
   if (mcpPlugins.length > 0 && config.mcpToolNames.length > 0) {
     const serverNames = mcpPlugins.map(plugin => plugin.config.serverName);

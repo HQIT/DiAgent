@@ -1,8 +1,9 @@
 /** 验证 DiOS 用来探测常驻 DiAgent 的 HTTP 契约。 */
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, mkdtempDisposable, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,6 +12,111 @@ import { completeChat } from '../dist/service/chat.js';
 import { createServiceServer } from '../dist/service/server.js';
 import * as serviceServer from '../dist/service/server.js';
 import { assertProfile } from './profile-contract.mjs';
+import { LegacySessions } from '../dist/service/legacy-sessions.js';
+
+test('session byte budget evicts oldest messages using UTF-8 size', () => {
+  const older = { role: 'user', content: '旧'.repeat(20) };
+  const latest = { role: 'assistant', content: '新'.repeat(20) };
+  const sessions = new LegacySessions({ MAX_HISTORY_BYTES: String(Buffer.byteLength(JSON.stringify([latest]))) });
+  sessions.append('session', [], [older, latest]);
+  assert.deepEqual(sessions.get('session'), [latest]);
+  sessions.append('oversized', [], [{ role: 'user', content: '🙂'.repeat(100) }]);
+  assert.deepEqual(sessions.get('oversized'), []);
+  assert.deepEqual(sessions.list().map(row => row.session_id), ['session']);
+});
+
+test('global byte budget evicts least recently used sessions and releases deleted bytes', () => {
+  const message = { role: 'user', content: '消息🙂' };
+  const budget = Buffer.byteLength(JSON.stringify([message])) * 2;
+  const sessions = new LegacySessions({ MAX_TOTAL_HISTORY_BYTES: String(budget) });
+  sessions.append('oldest', [], [message]);
+  sessions.append('second', [], [message]);
+  sessions.get('oldest');
+  sessions.append('third', [], [message]);
+  assert.deepEqual(sessions.list().map(row => row.session_id), ['oldest', 'third']);
+  sessions.delete('oldest');
+  sessions.append('fourth', [], [message]);
+  assert.deepEqual(sessions.list().map(row => row.session_id), ['third', 'fourth']);
+});
+
+test('reading session history cannot mutate retained messages or bypass byte accounting', () => {
+  const message = { role: 'user', content: 'saved' };
+  const sessions = new LegacySessions({});
+  sessions.append('session', [], [message]);
+  const history = sessions.get('session');
+  history[0].content = 'changed';
+  history.push({ role: 'assistant', content: 'injected' });
+  assert.deepEqual(sessions.get('session'), [message]);
+});
+
+test('unexpected request failure closes the response without rejecting cleanup', { timeout: 5_000 }, async () => {
+  const service = createServiceServer();
+  service.prependListener('request', (_request, response) => {
+    response.end = () => { throw new Error('fixture response failure'); };
+  });
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  try {
+    await assert.rejects(fetch('http://127.0.0.1:' + service.address().port + '/v1/sessions',
+      { signal: AbortSignal.timeout(1_000) }), /fetch failed/);
+  } finally { await service.shutdown(100); }
+});
+
+test('service shutdown bounds cleanup of an unfinished request body', { timeout: 5_000 }, async () => {
+  const service = createServiceServer();
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  const incoming = once(service, 'request');
+  const request = httpRequest('http://127.0.0.1:' + service.address().port + '/v1/chat/completions', { method: 'POST' });
+  const disconnected = new Promise(resolve => request.once('error', resolve));
+  request.write('{');
+  await incoming;
+  try {
+    await service.shutdown(25);
+    await disconnected;
+    assert.equal(service.listening, false);
+  } finally { request.destroy(); await service.shutdown(); }
+});
+
+for (const signal of ['SIGTERM', 'SIGINT']) test(`service entrypoint exits cleanly after ${signal}`, { timeout: 10_000 }, async context => {
+  const hook = `import { Server } from 'node:http';
+    const listen = Server.prototype.listen;
+    Server.prototype.listen = function(_port, ...args) {
+      this.once('listening', () => process.send({ port: this.address().port }));
+      return listen.call(this, 0, ...args);
+    };
+    process.on('message', signal => process.emit(signal));`;
+  const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook), 'dist/service/server.js'], {
+    env: { ...process.env, DIAGENT_SERVICE_HOST: '127.0.0.1', DIAGENT_SERVICE_PORT: '8000' },
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+  });
+  context.after(() => { if (child.exitCode === null) child.kill(); });
+  const exited = once(child, 'exit');
+  const [{ port }] = await once(child, 'message');
+  assert.equal((await fetch('http://127.0.0.1:' + port + '/health')).status, 200);
+  // Windows 不投递 POSIX 信号，通过 IPC 触发同一个进程信号监听器。
+  if (process.platform === 'win32') child.send(signal);
+  else child.kill(signal);
+  assert.deepEqual(await exited, [0, null]);
+});
+
+for (const connection of [
+  { url: 'http://127.0.0.1:1', headers: { Authorization: 'Bearer fixture' } },
+  { url: 'http://user:fixture@127.0.0.1:1' },
+  { url: 'http://127.0.0.1:1?key=fixture' },
+]) test('managed shell refuses local MCP credentials ' + JSON.stringify(connection), () => withChatFixture(async (_send, received, _base, env) => {
+  const config = join(env.AGENT_WORKSPACE, 'mcp.json');
+  await writeFile(config, JSON.stringify({ local: { transport: 'streamable_http', ...connection } }));
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  let completion;
+  try {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    completion = completeChat({ model: 'fixture-model', messages: [{ role: 'user', content: 'Inspect' }], tool_selection: { tool_ids: ['shell'] } },
+      { ...env, MCP_CONFIG_PATH: config }, AbortSignal.timeout(15000), { token: 'fixture-model-grant' });
+  } finally { Object.defineProperty(process, 'platform', platform); }
+  await assert.rejects(completion, error => error.status === 400 && /locally configured MCP connection credentials/.test(error.message));
+  assert.equal(received.length, 0);
+}, { modelProxy: true }));
 
 async function chatProfileRows(toolIds = [], skillNames = []) {
   await mkdir('.cache', { recursive: true });
@@ -157,7 +263,7 @@ async function withChatFixture(run, {
     headers: { 'Content-Type': 'application/json', ...(modelGrant ? { 'X-DiAgent-Model-Grant': modelGrant } : {}) },
     body: JSON.stringify({ model: 'fixture-model', stream, messages, tool_selection: toolSelection }), signal,
   });
-  await run(send, received, 'http://127.0.0.1:' + service.address().port, serviceEnv);
+  await run(send, received, 'http://127.0.0.1:' + service.address().port, serviceEnv, service);
 }
 
 test('the configured Chat timeout cancels a pending grant check with HTTP 504', { timeout: 5_000 }, () =>
@@ -703,6 +809,25 @@ test('cancelling a Chat SSE request closes the upstream model stream', { timeout
     } finally {
       finish.resolve();
     }
+  }, { beforeFinish: finish.promise, onModelClose: ended => upstreamClosed.resolve(!ended) });
+});
+
+test('service shutdown aborts active Chat and closes its listener after cleanup', { timeout: 20_000 }, async () => {
+  const finish = Promise.withResolvers();
+  const upstreamClosed = Promise.withResolvers();
+  await withChatFixture(async (send, _received, base, _env, service) => {
+    try {
+      const response = await send([{ role: 'user', content: 'Review the draft' }], true);
+      const reader = response.body.getReader();
+      assert.match(new TextDecoder().decode((await reader.read()).value), /A2A reply/);
+      const shuttingDown = service.shutdown(5_000);
+      assert.equal(service.shutdown(5_000), shuttingDown, 'shutdown is idempotent');
+      await shuttingDown;
+      assert.equal(service.listening, false);
+      await assert.rejects(fetch(base + '/health'));
+      assert.equal(await Promise.race([upstreamClosed.promise,
+        once(AbortSignal.timeout(2_000), 'abort').then(() => false)]), true);
+    } finally { finish.resolve(); }
   }, { beforeFinish: finish.promise, onModelClose: ended => upstreamClosed.resolve(!ended) });
 });
 
