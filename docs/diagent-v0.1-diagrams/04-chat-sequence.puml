@@ -1,5 +1,5 @@
 @startuml
-title 04  Chat · 会话、SSE 和人工审批
+title 04  常驻对话服务 · Chat、受管代理与 SSE
 skinparam backgroundColor #F9FBFE
 skinparam defaultFontName Microsoft YaHei
 skinparam defaultFontColor #14273E
@@ -13,54 +13,72 @@ skinparam nodeBorderColor #7896B2
 skinparam databaseBorderColor #7896B2
 skinparam artifactBorderColor #7896B2
 skinparam sequence {
-    ParticipantBackgroundColor #EAF2FF
-    ParticipantBorderColor #7595B4
-    LifeLineBorderColor #94A9BF
-    GroupBackgroundColor #EDF6F3
-    GroupBorderColor #8EADA2
-    ReferenceBackgroundColor #EDF6F3
-    ReferenceBorderColor #8EADA2
+  ParticipantBackgroundColor #E0EDFF
+  ParticipantBorderColor #7595B4
+  LifeLineBorderColor #94A9BF
+  GroupBackgroundColor #EDF7F3
+  GroupBorderColor #8EADA2
 }
 hide footbox
-actor "用户" as User
-participant "DiOS Chat" as OS
-database "DiOS DB" as DB
-participant "TS HTTP / SSE" as Http
-participant "运行模块 + SDK" as Run
-participant "DSH Agent / Session" as DSH
-participant "工具 / DiOS CLI" as Tool
+skinparam maxMessageSize 320
+autonumber
+actor "调用方 / DiOS" as Caller
+box "常驻容器 · agent-service / service" #E7F5EF
+participant "server.ts / chat.ts" as HTTP
+participant "writeChatProfile\nrunDshTurn + SDK" as Run
+participant "本轮 DSH 子进程" as DSH
+end box
+participant "受管模型代理" as Proxy
+participant "授权工具\nMCP 网关 / DiOS CLI / 事件 API" as Tool
 
-User -> OS : 发送消息
-OS -> DB : 读取展示历史，保存用户消息
-OS -> Http : POST /v1/chat/completions\n完整 messages 与本轮授权
-Http -> Run : 解析历史、模型与工具选择
-Run -> DSH : 启动本轮 Session，装配历史，提交输入
-loop 会话执行期间
-    opt 有获准工具
-        DSH -> Tool : 执行 Shell / MCP / HQIT 工具
-        Tool --> DSH : 工具结果或审批状态
+note over Caller, HTTP
+  调用方保存历史，每轮传完整 messages；常驻 HTTP 容器可复用。
+  GET /health 可探活；每轮单独启动并回收 DSH 子进程。
+end note
+Caller -> HTTP : POST /v1/chat/completions\nmessages、model、stream、tool_selection.tool_ids\ncustom_fields.reasoning.{recursion_limit,max_tool_rounds}\nX-DiAgent-Model-Grant（可选 X-DiAgent-Model-Context-Length）
+HTTP -> Proxy : POST <DIAGENT_MODEL_PROXY_URL>/grants/check\nBearer grant；{agent_id, model}
+alt 授权无效 / 不属于该 Agent / 配额耗尽
+  Proxy --> HTTP : 401 / 403 / 429
+  HTTP --> Caller : HTTP 错误；不启动模型或工具
+else 授权有效
+  Proxy --> HTTP : 204，或 200 + mcp_servers\n通用 URL / headers / token 或 DiOS grant_id / token
+  HTTP -> HTTP : 使用部署代理地址与本轮模型 grant\n有 Shell 时拒绝遗留本地模型 / MCP 凭据
+  HTTP -> Run : 解析历史、角色、工具与预算\nrecursion_limit 默认 100
+  Run -> Run : 最小 DSH 内核 + 本轮授权能力\nshell / skill / mcp / publish_event\ndiagent-model-request / tool-selection\n按需 chat-history / chat-stream / tool-round-limit
+  Run -> DSH : SDK 启动本轮会话，注入历史并提交输入
+  loop 模型与工具轮次
+    DSH -> Proxy : <代理地址>/chat/completions + Bearer grant
+    Proxy --> DSH : 转发模型 JSON / SSE
+    opt 获准工具调用
+      DSH -> Tool : Shell / Skill / Streamable HTTP MCP / publish_event
+      Tool --> DSH : 工具结果 / approval_required / pending_hil
     end
-    DSH -->> Run : 文本或工具事件
-    opt 请求 SSE
-        Run -->> Http : 映射本轮事件
-        Http -->> OS : 文本、tool_call 或 event_approval
-        opt DiOS CLI 返回待审批
-            OS -> OS : pending_hil 映射为 hil
-        end
-        OS -->> User : 更新回答、工具或审批提示
+    DSH -->> Run : 文本增量或模型步骤 / 工具事件
+    opt stream=true
+      Run -->> HTTP : chat-stream / chatToolStream 映射
+      HTTP -->> Caller : data: chat.completion.chunk\ndelta.content / delta.reasoning_content
+      HTTP -->> Caller : event: tool_call\ntool_call_start / tool_call_end / tool_call_error
+      opt publish_event 返回 approval_required + 有效 event_id
+        HTTP -->> Caller : event: event_approval；{event_id}
+      end
+      opt DiOS CLI 返回 pending_hil
+        Caller -> Caller : 消费 Shell 结果，DiOS 映射 pending_hil → hil
+      end
     end
+  end
+  DSH --> Run : 最终回答 / 执行错误
+  Run -> DSH : 关闭子进程；清理本轮临时配置
+  alt 成功且 stream=true
+    HTTP --> Caller : finish_reason: "stop" + data: [DONE]
+  else 成功且非流式
+    HTTP --> Caller : chat.completion JSON
+  else 失败
+    HTTP --> Caller : 已开流：data: {error} 并结束\n未开流：HTTP 错误
+  end
 end
-DSH --> Run : 最终回答与终态
-Run --> Http : 返回运行结果
-alt 非流式
-    Http --> OS : chat.completion JSON
-    OS --> User : 最终回答
-else SSE
-    Http --> OS : finish chunk / [DONE]
-    OS --> User : 流结束
-end
-OS -> DB : 保存展示用回答
-note over OS, DB
-  DiOS 维护对话历史，常驻容器可复用
+note over HTTP, DSH
+  纯问答逐段流式输出；启用工具时按模型步骤发送文本。
+  带工具调用步骤的前置文字进入 reasoning_content；最终回答进入 content。
+  客户端断开或整体超时取消本轮 DSH。
 end note
 @enduml

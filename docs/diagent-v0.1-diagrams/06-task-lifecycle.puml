@@ -1,5 +1,6 @@
 @startuml
-title 06  一次性任务 · 执行状态与退出
+!pragma layout smetana
+title 06  任务全生命周期 · 控制平面状态与容器退出语义
 skinparam backgroundColor #F9FBFE
 skinparam defaultFontName Microsoft YaHei
 skinparam defaultFontColor #14273E
@@ -12,36 +13,61 @@ skinparam componentBorderColor #7595B4
 skinparam nodeBorderColor #7896B2
 skinparam databaseBorderColor #7896B2
 skinparam artifactBorderColor #7896B2
-hide empty description
 skinparam state {
-    BackgroundColor #EAF2FF
-    BorderColor #7595B4
-    FontColor #14273E
+  BackgroundColor #E0EDFF
+  BorderColor #7595B4
+  FontColor #14273E
 }
-state "启动 / 读配置" as Start
-state "SDK 初始化" as Boot
-state "运行 Agent" as Running
-state "保存结果" as Persist
-state "关闭 DSH" as Close
-state "退出 0" as Ok #DDF2E9
-state "非零退出" as Failed #FBECEC
+hide empty description
+top to bottom direction
+state "starting\n已持久化 / 容器启动中" as Starting
+state "running\n执行当前容器段" as Running
+state "paused\n当前段结束 / 可申请续跑" as Paused #FFF6E6
+state "completed\n执行完成" as Completed #E7F5EF
+state "failed\n执行或控制器失败" as Failed #FBECEC
+state "cancelled\n调用方取消" as Cancelled #FBECEC
 
-[*] --> Start : DiOS 启动 task 容器
-Start --> Boot : 配置通过
-Start --> Failed : 缺失或非法配置
-Boot --> Running : 初始化完成
-Boot --> Close : 初始化失败或收到停止信号
-Running --> Persist : 确认任务完成
-Running --> Close : 失败、超时或收到停止信号
-Persist --> Close : 记录产物落盘结果
-Close --> Ok : 执行成功且产物已写入
-Close --> Failed : 失败 / 中断或产物写入失败
-Ok --> [*]
-Failed --> [*]
+[*] --> Starting : 新任务通过校验 / 预留槽位
+Starting --> Running : 容器已启动
+Starting --> Failed : 启动失败 / 对账失败\n详见下方说明
+Running --> Completed : exit 0 + result completed\n兼容无结果 / 非 failed、paused 状态
+Running --> Paused : exit 0 + result paused\npause_on_limit 步数耗尽
+Paused --> Starting : POST /v1/tasks/{id}/resume\n重新校验权限 / 模型 / 镜像名与 ID\n有效 checkpoint_ref；无在途下载\n新 broker / localGrant + 槽位
+Running --> Failed : step_limit / loop_detected / timeout\ninvalid_config / engine_error / 非零退出\n重启孤儿：control_plane_restarted
+Starting --> Cancelled : DELETE /v1/tasks/{id}\n等待启动处理完成后取消
+Running --> Cancelled : DELETE /v1/tasks/{id}
 
-note right of Running
-  DiAgent 负责 SDK 子进程收尾。
-  DiOS 当前 A2A 取消更新业务状态，
-  容器停止仍需从 DiOS 接到实际句柄。
+Completed --> [*] : 到期离线 prune
+Failed --> [*] : 到期离线 prune
+Cancelled --> [*] : 到期离线 prune
+Paused --> [*] : 到期离线 prune\n须 --include-paused
+
+note left of Paused
+  正常暂停生成 UUID checkpoint_ref。
+  broker 撤销，当前容器回收并释放槽位；
+  已停止后可读产物，工作区 / dsh-home 保留。
+  恢复经 starting 再 running；流文件逐段重置。
+  状态收集按 exit 0 + paused 接纳；
+  恢复才验证 checkpoint_ref 与暂停授权。
 end note
+note right of Failed
+  连续有循环守卫拒绝且无非拒绝工具进展
+  达阈值：下次模型请求前 loop_detected，
+  即使开启检查点也失败，不暂停。
+  Task 退出码：0 完成 / 暂停；1 执行失败；
+  2 配置错误。文本副本 I/O 失败不改终态。
+end note
+note right of Cancelled
+  revoke / close broker 后持久化 cancelled，
+  再 stop -t 5 / rm；重复 DELETE 保留原终态。
+  stopPending：未停止仍占槽、禁止读产物；
+  cleanupPending：待 rm，查询 / 扫描 / 重启重试。
+end note
+legend bottom
+  六种框内名称为 TaskRecord.status；[*] 的离线 prune 表示删除记录，不是第七种状态。
+  离线清理命令：npm run task-api:prune；年龄阈值必填，可先 dry-run。
+  与控制器共用 TaskRootLock；仅清理到期终态且 stopPending / cleanupPending 均已清除。
+  正常段终态撤销 broker 并清理容器；重启时仍运行但丢失 broker 的孤儿先失败再停止。
+  starting 对账：created / 缺失容器失败；已退出容器按同一结果规则直接进入 completed / paused / failed。
+endlegend
 @enduml

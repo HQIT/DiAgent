@@ -1,6 +1,6 @@
 @startuml
 !pragma layout smetana
-title 02  DiAgent 内部 · 共享执行与配置装配（目标设计）
+title 02  DiAgent 内部组件与分层架构
 skinparam backgroundColor #F9FBFE
 skinparam defaultFontName Microsoft YaHei
 skinparam defaultFontColor #14273E
@@ -14,29 +14,39 @@ skinparam nodeBorderColor #7896B2
 skinparam databaseBorderColor #7896B2
 skinparam artifactBorderColor #7896B2
 top to bottom direction
-component "DiOS / 外部调度器" as OS #E0EDFF
-node "DiAgent 容器 · 可运行任一入口" as Box #F0F5FC {
-  package "TypeScript 主进程" as TS #EFF5FE {
-    component "Task 入口\n配置、结果文件与退出码" as Task #E0EDFF
-    component "HTTP 入口\nChat / SSE 与健康检查" as Http #E0EDFF
-    component "共享 profile 装配\n校验插件、参数和权限" as Config #FFFFFF
-    component "runDshTurn + DSH SDK\n会话、事件与收尾" as Run #FFFFFF
-    artifact "内置配置\n基础 · 模型与角色，零业务工具\n一次性任务默认 · 产物与预算\n常驻对话默认 · 历史与 SSE" as Defaults #FFF6E6
-    Task -[hidden]right- Http
-    Task -down-> Config : 任务请求
-    Http -down-> Config : 对话请求
-    Defaults -right-> Config : 继承基础与选定默认项
-    Config -down-> Run : 本次生效的 profile
-  }
-  package "DSH 子进程" as Child #EDF7F3 {
-    component "DSH 会话与模型循环" as Core #DDF2E9
-    component "本次获准的工具\n文件、Skills、MCP、Shell、事件" as Tools #DDF2E9
-    Core -right-> Tools
-  }
+node "Control Plane · agent-control / control · src/task-api/\n独立 Node 24 进程；不加载 DSH" as Control #E0EDFF {
+  component "HTTP / SSE\nserver.ts · stream.ts\nmultipart.ts · artifacts.ts" as HTTP #E0EDFF
+  component "TaskJobs · jobs.ts\n幂等提交 idempotency.ts\nTaskRootLock · root-lock.ts\n离线保留 prune.ts" as Jobs #E0EDFF
+  component "Profile / ModelPool\nprofiles.ts · models.ts\n公共资产 + 同级私有策略" as Policy #FFF6E6
+  component "每任务 TaskBroker · broker.ts\nAF_UNIX + localGrant · usage\nHostToolLedger · host-tools.ts\n0600 账本 · fsync + rename" as Broker #FFF6E6
+  component "TaskDocker · docker.ts\nDocker CLI / DooD\nbind 翻译 / volume-subpath" as Docker #E0EDFF
+  HTTP --> Jobs
+  Jobs --> Policy
+  Jobs --> Broker : 开启 / 撤销
+  Jobs --> Docker : 容器生命周期
 }
-folder "挂载的 /workspace" as Work #FFFFFF
-OS -down-> Task : TASK_CONFIG 与本次授权
-OS -down-> Http : HTTP / SSE 与本次授权
-Run -down-> Core : stdio JSON-RPC
-Tools --> Work : 获准时访问
+node "Execution Runtime · task-base / service\n共用构建期裁剪的 DSH runtime；每次运行启动独立子进程" as Runtime #E7F5EF {
+  package "TypeScript 入口与共享运行模块" as TS #EDF7F3 {
+    component "Task · src/task/\nmain.ts · config.ts\nmodel-bridge.ts\nresult-protocol.ts · trace.ts" as Task #E0EDFF
+    component "Chat · src/service/\nserver.ts · chat.ts\nchat-tool-events.ts\nlegacy-event / sessions / tools" as Chat #E0EDFF
+    component "共享 DSH 装配 · src/dsh/\nprofile.ts：writeTaskProfile / writeChatProfile\ntask-runtime.ts：runDshTask / runDshTurn\ntask-child.ts：受管 Task 限制进程能力" as Run #FFFFFF
+    Task --> Run
+    Chat --> Run
+  }
+  package "DSH 子进程 · SDK / stdio JSON-RPC" as DSH #EDF7F3 {
+    component "最小执行内核\nllm-pi-ai · system-prompt\nagent-loop · compaction-basic\n保留会话 / 存储 / 权限等基础设施\nsharedDisabled 禁用 37 项内置插件" as Kernel #E7F5EF
+    component "按授权加载能力包\nFiles / Shell / Skills / MCP\n具名子 Agent：delegate_<name>\n角色独立工具 / Skill / MCP" as Packs #E7F5EF
+    component "DiAgent 插件 · ID 均以 diagent- 开头\nmodel-request · tool-selection · tool-round-limit\ntask-file-scope · legacy-shell · shell-guard\nloop-guard · host-tools · task-trace-stream\ntask-agent-resources · publish-event\nchat-history · chat-stream · mcp-tool-selection" as Plugins #FFF6E6
+    Kernel --> Packs
+    Kernel --> Plugins : 按入口 / 条件装配
+  }
+  Run --> Kernel : 官方 TS SDK
+}
+Docker --> Runtime : Task：启动容器\nTASK_CONFIG + 协议挂载
+Runtime --> Broker : Task 模型桥 / host_tools\nAF_UNIX model.sock
+legend bottom
+  Task：文件作用域、Shell 删除 gate、循环拒绝熔断按配置装配。
+  Chat：授权 Shell / Skills / MCP / publish_event；不开放 Files 或子 Agent。
+  构建裁掉 WASM Office、UI / 实验包与 source maps；office-task 仅为任务兼容别名。
+endlegend
 @enduml

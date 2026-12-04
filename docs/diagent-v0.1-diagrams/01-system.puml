@@ -1,6 +1,6 @@
 @startuml
 !pragma layout smetana
-title 01  系统黑盒 · DiOS 与 DiAgent
+title 01  系统黑盒 · 控制平面、DiOS 与三张分层镜像
 skinparam backgroundColor #F9FBFE
 skinparam defaultFontName Microsoft YaHei
 skinparam defaultFontColor #14273E
@@ -13,33 +13,45 @@ skinparam componentBorderColor #7595B4
 skinparam nodeBorderColor #7896B2
 skinparam databaseBorderColor #7896B2
 skinparam artifactBorderColor #7896B2
-left to right direction
-actor "使用者 / 外部事件源" as Caller
-actor "外部调度器" as ExternalScheduler
-node "部署环境" as Host #F0F4F9 {
-  component "DiOS" as OS #E0EDFF
-  note bottom of OS
-    注册 Agent 与资源
-    事件路由、调度与授权
-    保存 Chat 历史、运行状态及产物索引
-  end note
-  component "独立任务 API" as HostAPI #E0EDFF
-  node "Docker Engine" as Docker #F2F4F8 {
-    node "DiAgent 容器\n使用相同的执行逻辑" as Agent #E7F5EF
-  }
-  artifact "固定版本运行层\nTask / HTTP 启动入口" as Image #F4F7FD
-  database "Agent 工作区" as Work #FFFFFF
+top to bottom direction
+package "1 · 外部业务后端 / 长任务" as Long #F0F4F9 {
+  actor "业务调用方\n仅需 HTTP 客户端" as Caller
+  node "agent-control / control\nNode 24 + yaml + Docker CLI；不含 DSH\n任务 HTTP / SSE + 每任务 TaskBroker" as Control #E0EDFF
+  node "宿主 Docker Engine\nDooD：控制器独占 Docker socket" as Docker #E0EDFF
+  node "agent-task / task-base\n裁剪后的 DSH 任务容器\n默认 --network none" as Task #E7F5EF
+  cloud "上游 LLM / host_tools Webhook\n固定模型路由 + usage\n工具账本 fsync 后单次 POST" as Upstream #FFF6E6
+  component "可选 Streamable HTTP MCP 网关\n有非空 MCP 配置才启用部署网络\n网络范围由部署方限制" as TaskMCP #FFF6E6
+  Caller --> Control : Bearer HTTP / SSE\nPOST /v1/tasks · GET 状态\nevents / trace / artifacts\nresume · DELETE
+  Control --> Docker : Docker CLI\n启动 / 检查 / 停止 / 移除
+  Docker --> Task : 同级容器挂载\nbind 翻译 / volume-subpath
+  Task --> Control : 模型与 /tools/call\nAF_UNIX model.sock\n+ localGrant
+  Control --> Upstream : 上游密钥 / Webhook 凭据\n只保留在控制器
+  Task --> TaskMCP : 获准的 MCP 连接
 }
-cloud "模型端点 / MCP 工具" as External #FFFFFF
-
-Caller --> OS : Chat / Webhook / A2A
-ExternalScheduler --> HostAPI : 提交任务、状态、产物
-HostAPI --> Docker : 启动一次性容器
-OS --> Docker : 启动与检查容器\n读取退出状态与日志
-Image ..> Agent : «instantiate»
-OS --> Agent : HTTP / SSE\n本次授权的能力
-OS --> Work : task · 写任务 JSON\n读取结果及登记产物
-Agent --> Work : 读取配置、访问文件\n写 task_result.md / task.log
-Agent --> External : 模型与获准工具调用
-Agent --> OS : MCP 网关 / publish_event
+package "2 · 在线 Chat / 常驻 A2A" as ChatLane #F0F4F9 {
+  actor "DiOS / 在线调用方" as ChatCaller
+  node "agent-service / service\n常驻 HTTP；每轮独立 DSH 子进程" as Service #E7F5EF
+  component "受管模型代理 / MCP 网关\n/grants/check · /chat/completions\n按轮次提供 MCP 连接" as Proxy #E0EDFF
+  cloud "上游 LLM / MCP 服务\n供应商凭据留在代理 / 网关" as ChatUpstream #FFF6E6
+  ChatCaller --> Service : POST\n/v1/chat/completions\nJSON / SSE\n单轮 grant
+  Service --> Proxy : 校验 grant / 推理\nStreamable HTTP\nMCP
+  Proxy --> ChatUpstream : 模型 / 工具转发
+}
+package "3 · 平台调度器直连协议" as DirectLane #F0F4F9 {
+  actor "DiOS / 自有容器调度器" as Scheduler
+  node "宿主 Docker Engine\n平台自行管理生命周期" as DirectDocker #E0EDFF
+  node "task-base 任务容器\n与控制平面使用同一执行底座" as DirectTask #E7F5EF
+  database "任务配置 / 协议 / 工作区\nTASK_CONFIG\nDIAGENT_TASK_PROTOCOL_DIR\n可选 AF_UNIX 模型桥\nresult.json · 事件 · 产物" as Protocol #EDF7F3
+  Scheduler --> DirectDocker : 选择镜像与挂载 / 授权
+  DirectDocker --> DirectTask : 启动 / 检查 / 停止
+  DirectTask --> Protocol : 读配置\n写协议 / 产物
+}
+Long -[hidden]right-> ChatLane
+ChatLane -[hidden]right-> DirectLane
+legend bottom
+  control 独立构建；task-base / service 共用裁剪 runtime；office-task 仅为 task-base 兼容别名。
+  task-base 不含 WASM Office；原生 Office / 科研 / 浏览器工具链由下游镜像分层派生。
+  控制平面任务：供应商模型密钥、Webhook 凭据与 Docker socket 不进沙箱；MCP 上游凭据留在网关。
+  仅挂自身 /workspace（含 output）、只读 /profile、/run/diagent/task.json 与 /run/diagent/protocol。
+endlegend
 @enduml

@@ -1,5 +1,5 @@
 @startuml
-title 03  一次性任务 · 配置、模型、工具和产物
+title 03  一次性任务完整链路 · 控制平面与隔离协议
 skinparam backgroundColor #F9FBFE
 skinparam defaultFontName Microsoft YaHei
 skinparam defaultFontColor #14273E
@@ -13,48 +13,89 @@ skinparam nodeBorderColor #7896B2
 skinparam databaseBorderColor #7896B2
 skinparam artifactBorderColor #7896B2
 skinparam sequence {
-    ParticipantBackgroundColor #EAF2FF
-    ParticipantBorderColor #7595B4
-    LifeLineBorderColor #94A9BF
-    GroupBackgroundColor #EDF6F3
-    GroupBorderColor #8EADA2
-    ReferenceBackgroundColor #EDF6F3
-    ReferenceBorderColor #8EADA2
+  ParticipantBackgroundColor #E0EDFF
+  ParticipantBorderColor #7595B4
+  LifeLineBorderColor #94A9BF
+  GroupBackgroundColor #EDF7F3
+  GroupBorderColor #8EADA2
 }
 hide footbox
-actor "事件 / A2A" as Caller
-participant "DiOS" as OS
+skinparam maxMessageSize 320
+autonumber
+actor "业务调用方" as Caller
+box "可信控制平面 · agent-control" #E0EDFF
+participant "HTTP / TaskJobs" as API
+participant "TaskBroker\nHostToolLedger" as Broker
+end box
 participant "Docker Engine" as Docker
-participant "TS Task 入口" as Task
-participant "配置 + DSH 运行模块" as Run
+box "隔离容器 · task-base" #E7F5EF
+participant "src/task\n共享 DSH 运行模块" as Task
 participant "DSH 子进程" as DSH
-database "/workspace" as WS
-participant "模型 / MCP 网关" as External
+end box
+database "挂载的协议 / 工作区" as Files
+participant "LLM / Webhook\nMCP 网关" as Upstream
 
-Caller -> OS : 触发一次任务
-OS -> WS : 写任务 JSON 与必要的 MCP 配置
-OS -> Docker : 选 task 镜像，挂载工作区，启动
-Docker -> Task : 传入 TASK_CONFIG
-Task -> Run : 解析模型、角色、Skills 与工具配置
-Run -> DSH : SDK 启动并初始化，再提交任务
-loop 模型决策与获准工具调用
-    DSH -> External : 模型请求 / MCP 工具调用
-    External --> DSH : 模型或工具结果
-    DSH -> WS : Skill / 文件 / Shell 共用工作区
-    DSH --> Run : 会话事件与工具结果
+note over Caller, Task
+  DiOS / 自有调度器也可直接启动 task-base，使用同一 TASK_CONFIG 与文件协议；
+  下图展开 agent-control 路径，Docker socket 只交给可信调度方。
+end note
+Caller -> API : POST /v1/tasks：JSON 或 multipart\nBearer + 可选 Idempotency-Key
+API -> API : 校验 profile / 私有策略与请求指纹\n重放已有任务，或预留并发槽位
+API -> Broker : 开启每任务 AF_UNIX model.sock\n生成临时 localGrant
+API -> Files : 保存输入、0600 task.json / state.json\n私有账本与上游密钥不挂给容器
+API -> Docker : 启动 task-base / 策略指定镜像\n默认 --network none；MCP 可选限制网络
+Docker -> Task : TASK_CONFIG + 协议目录\nDIAGENT_TASK_PROTOCOL_DIR\nDIAGENT_TASK_MODEL_SOCKET\nOUTPUT_DIR=/workspace/output
+API --> Caller : 202 + Location + TaskRecord
+Task -> Task : loadTaskConfig / TaskResultProtocol\n启动受管模型桥，装配 profile.ts
+note over Task, DSH
+  最小内核 + 授权能力包；Task 按条件加载 shell-guard / loop-guard。
+  具名委托 delegate_<name> 可用；host_tools 与具名子 Agent 不可组合。
+end note
+Task -> DSH : SDK 启动 / 提交任务；订阅全会话树
+Caller -> API : GET /v1/tasks/{id}/events?view=progress|trace\nLast-Event-ID / after_seq
+loop 模型决策与获准工具
+  DSH -> Task : 本地 HTTP 模型请求 / host_tools
+  Task -> Broker : 模型桥 → AF_UNIX model.sock + localGrant
+  alt 模型请求
+    Broker -> Upstream : POST 上游 /chat/completions\n固定模型；计量 usage
+    Upstream --> Broker : JSON / SSE + usage
+  else host_tools
+    Broker -> Broker : 校验 call_id + 参数指纹 / 配额\nstarted 账本 fsync + rename
+    Broker -> Upstream : 单次 POST 业务 Webhook\n禁止重定向 / 自动重试
+    Upstream --> Broker : 工具结果；持久化 completed
+  end
+  Broker --> Task : 模型响应 / 工具结果
+  Task --> DSH : 本地模型桥转发
+  opt 授权 Files / Shell / Skills / MCP / 具名子 Agent
+    DSH -> Files : 工作区文件操作 / 读取只读资产
+    DSH -> Upstream : MCP（仅授权网络）
+    DSH -> DSH : 内部 delegate_<name>（如已配置）
+  end
+  DSH -->> Task : 根会话进度 + 全树 trace
+  Task -> Files : 追加 events.ndjson / trace.ndjson\ntrace 可选文本 / 推理增量
+  Files -->> API : 读取完整 NDJSON 行
+  API -->> Caller : SSE：id / event / data；支持游标续订
 end
-alt 任务完成
-    DSH --> Run : 终态与最终回答
-    Run --> Task : 成功结果
-    Task -> WS : 落盘 task_result.md 与 task.log
-    Task -> Run : 关闭并回收 DSH
-    Task --> Docker : 退出码 0
-else 执行失败 / 超时
-    Run --> Task : 可诊断失败
-    Task -> WS : 记录错误
-    Task -> Run : 回收 DSH 与本次执行
-    Task --> Docker : 非零退出
+alt 完成 / 暂停 / 执行失败
+  DSH --> Task : 最终回答 / step_limit / loop_detected / 错误
+  Task -> Files : 原子 result.json（completed / paused / failed）\n文本副本与交付物：/workspace/output
+  Task --> Docker : 退出 0：completed / paused\n退出 1：失败；2：配置错误
+  API -> Docker : inspect 容器退出状态
+  API -> Broker : revoke + close，累计跨段 usage
+  API -> Files : 原子保存终态；保留工作区 / 检查点
+  API -> Docker : rm；失败保留 cleanupPending 重试
+else 调用方取消
+  Caller -> API : 幂等 DELETE /v1/tasks/{id}
+  API -> Broker : revoke + close
+  API -> Files : cancelled + stopPending / cleanupPending
+  API -> Docker : stop -t 5，再 rm；失败后续重试
 end
-OS -> Docker : 读取退出码与日志
-OS -> WS : 查找结果文件，登记 A2A 产物
+API -->> Caller : SSE 排空后关闭；必要时合成 task_end
+Caller -> API : GET /v1/tasks/{id}；GET /artifacts[/path]\n终态且已停止时可读取部分产物
+opt paused 且有合法 checkpoint_ref，私有策略允许
+  Caller -> API : POST /v1/tasks/{id}/resume
+  API -> API : 核对模型 / 预算 / 镜像名与 ID\n无在途产物读取；预留槽位
+  API -> Broker : 新 broker / localGrant；沿用宿主账本
+  API -> Docker : 同工作区 / 协议目录 + DIAGENT_TASK_RESUME_SESSION\n先 starting 后 running；新段流与游标重置
+end
 @enduml
