@@ -4,6 +4,13 @@
 
 v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次性任务和在线服务统一使用 DSH，旧镜像仅用于切换验证与回滚。
 
+## DSH 集成分支验收
+
+- [x] PR [#12](https://github.com/HQIT/DiAgent/pull/12) 合入 `integration/dsh-runtime`，合并提交 `3f3523f`；分支从 `master` 的 `5e22fb3` 创建，保留 74 个提交历史。
+- [x] HEAD `7996ed4` 的 [DSH CI](https://github.com/HQIT/DiAgent/actions/runs/47281362012) 通过：Task、Service、Control 三镜像构建及裁剪、Task、Control、Service 测试。本次未发布镜像。
+- [x] 独立代码与 HLD 评审完成，未发现阻断集成分支合并的问题。[评审结论](https://github.com/HQIT/DiAgent/pull/12#issuecomment-7404761364)。
+- [ ] 目标环境切换与兼容验收继续按下方既定清单推进。独立 API 的 `completed` 需结合成果校验；控制器重启时活动 broker 丢失按 `control_plane_restarted` 表达。DiOS 受管入口保持单一任务所有者。
+
 ## 控制平面分支合并与轨迹修复
 
 - [x] 将 `origin/rewrite/dsh-v0.1`（`c7612ac`，含 PR #15）合并至控制平面分支，保留双方功能与全部测试。Task 本地脚本与 CI 的完整 Node 参数逐字一致，同时包含 loop-guard、task-trace 和既有 API 测试，control 构建/测试/发布步骤保留。
