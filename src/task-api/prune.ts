@@ -49,7 +49,11 @@ async function pruneIndexes(root: string, deleted: Set<string>, dryRun: boolean)
       if (!isMissingPath(error)) process.stderr.write(JSON.stringify({ level: 'warn', event: 'submission_index_corrupt' }) + '\n');
       continue;
     }
-    if (!isObject(raw) || raw.version !== 1 || typeof raw.task_id !== 'string' || !taskIdPattern.test(raw.task_id)) continue;
+    if (!isObject(raw) || raw.version !== 1
+        || typeof raw.key !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(raw.key)
+        || typeof raw.task_id !== 'string' || !taskIdPattern.test(raw.task_id)
+        || typeof raw.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(raw.fingerprint)
+        || typeof raw.created_at !== 'string' || !Number.isFinite(Date.parse(raw.created_at))) continue;
     let stale = deleted.has(raw.task_id);
     if (!stale) {
       try { await lstat(join(root, raw.task_id)); }

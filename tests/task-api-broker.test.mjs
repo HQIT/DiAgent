@@ -80,6 +80,17 @@ test('SSE usage is split across chunks and the latest cumulative values count on
   controller.close();
 } }), { headers: { 'Content-Type': 'text/event-stream' } })));
 
+test('upstream errors redact credentials even when echoed across chunks', () => withBroker(async broker => {
+  const result = await socketCall(broker);
+  assert.equal(result.status, 401);
+  assert.doesNotMatch(result.body, /real-secret|cmVhbC1zZWNyZXQ=/);
+  assert.match(result.body, /\[REDACTED\]/);
+}, async () => new Response(new ReadableStream({ start(controller) {
+  controller.enqueue(new TextEncoder().encode('{"message":"invalid real-'));
+  controller.enqueue(new TextEncoder().encode('secret cmVhbC1zZWNyZXQ="}'));
+  controller.close();
+} }), { status: 401, headers: { 'Content-Type': 'application/json' } })));
+
 test('revoke aborts an in-flight upstream request immediately', async () => {
   const started = Promise.withResolvers();
   let signal;

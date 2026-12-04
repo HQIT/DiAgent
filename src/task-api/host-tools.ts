@@ -210,7 +210,8 @@ export class HostToolLedger {
         }
         const text = Buffer.concat(chunks).toString('utf8');
         let parsed: unknown;
-        try { parsed = JSON.parse(text); } catch { /* 非 JSON 错误只透传有界单行文本。 */ }
+        let validJson = true;
+        try { parsed = JSON.parse(text); } catch { validJson = false; }
         if (response.status === 200) {
           result = isObject(parsed) && typeof parsed.result === 'string' && Buffer.byteLength(parsed.result) <= 64 * 1024
             ? { status: 200, body: { result: parsed.result } }
@@ -220,7 +221,7 @@ export class HostToolLedger {
           const code = typeof fields.error_code === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(fields.error_code) ? fields.error_code : 'host_tool_http_error';
           const hint = cleanText(fields.hint) || cleanText(fields.recovery);
           result = failure(response.status >= 400 && response.status <= 599 ? response.status : 502, code,
-            cleanText(fields.message) || cleanText(fields.detail) || cleanText(text) || 'Host tool webhook failed', fields.retryable === true);
+            cleanText(fields.message) || cleanText(fields.detail) || (!validJson ? cleanText(text) : '') || 'Host tool webhook returned HTTP ' + response.status, fields.retryable === true);
           if (hint) result.body.hint = hint;
         }
       } catch {

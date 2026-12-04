@@ -690,7 +690,7 @@ MCP 配置是以服务器名为键的 JSON 对象，每项要求 Streamable HTTP
 
 任务默认在 `<root>/<id>/control/` 读写 `result.json` 和模型 socket。完成时读取 `steps`、`summary`、`error_code`、`error`、`checkpoint_ref`、`usage`。缺少结果文件时按容器退出码回收；非法 JSON、非普通单链接文件或超过 1 MiB 的结果标记 `invalid_task_result`。`exitCode === 0` 且结果为 `paused` 时返回暂停；退出成功且结果不是 `failed` 时完成，其余失败。`created` 或丢失容器均失败。HTTP 控制平面的退出码优先：只有容器退出码为 `0` 才可能登记 completed 或 paused，result.json 自报成功不能覆盖非零退出。
 
-broker 接受经过本地授权的 `POST /v1/chat/completions`，以及配置宿主工具时的 `POST /tools/call`；其他路由 `404`，授权错误或撤销后 `401`。文本请求上限 16 MiB，图片模型为 32 MiB，超限 `413`。每个转发请求累计一次 `model_requests`；JSON 或 SSE 响应的 usage 累计 Token。SSE 立即透传且每个请求取最新累计 usage，避免重复计数。JSON 旁路解析最多保留 32 MiB，SSE 单行最多保留 1 MiB；超出时仍完整转发响应，但不能提取该 JSON 响应或 SSE 行的 usage。上游缺少可解析 usage 时 Token 保持零，因此统计不替代供应商账单；模型请求没有自动重试。broker 存在时，以其统计覆盖容器自报 usage。
+broker 接受经过本地授权的 `POST /v1/chat/completions`，以及配置宿主工具时的 `POST /tools/call`；其他路由 `404`，授权错误或撤销后 `401`。文本请求上限 16 MiB，图片模型为 32 MiB，超限 `413`。每个转发请求累计一次 `model_requests`；JSON 或 SSE 响应的 usage 累计 Token。SSE 立即透传且每个请求取最新累计 usage，避免重复计数。JSON 旁路解析最多保留 32 MiB，SSE 单行最多保留 1 MiB；超出时仍完整转发响应，但不能提取该 JSON 响应或 SSE 行的 usage。上游缺少可解析 usage 时 Token 保持零，因此统计不替代供应商账单；模型请求没有自动重试。非 2xx 上游错误体先收集至最多 64 KiB，再替换真实上游 api_key 的原文、URL 编码、JSON 转义及 base64/base64url 形式；跨 chunk 凭据同样脱敏，超限时取消读取并返回固定安全错误，不透传部分错误体。2xx JSON/SSE 的流式转发与计量保持上述规则。broker 存在时，以其统计覆盖容器自报 usage。
 
 有活跃任务时控制器每 2 秒扫描一次，计时器不会阻止进程退出；为空或关闭时停止。HTTP 轮询和后台扫描合并同一任务的刷新。终态先原子落盘，再回收容器。普通已退出容器删除失败时保留待清理标记，后续轮询或启动对账重试。
 
@@ -707,11 +707,11 @@ broker 接受经过本地授权的 `POST /v1/chat/completions`，以及配置宿
 
 ## 进程生命周期与保留策略
 
-CLI 在启动对账前调用 `jobs.acquireLock()`，以 `wx`、权限 `0600` 创建 `<root>/.controller.lock`，保存 `{pid,started_at}`。锁内 PID 存活或 `kill(pid,0)` 返回 EPERM 时拒绝启动，报 `Another control plane instance holds this task root (pid ...)`；只有 ESRCH 才允许删除旧锁并重试独占创建一次，竞争失利直接失败。无效锁和无法判断的进程状态均拒绝接管。关闭仅删除本实例仍持有的文件身份与 PID 相符的锁。嵌入的 `createTaskApi` / `createTaskApiController` 不自动加锁，嵌入方若共享持久根，应显式调用 `acquireLock()` 并在监听前 `reconcile()`。
+CLI 在启动对账前调用 `jobs.acquireLock()`，以 `wx`、权限 `0600` 创建 `<root>/.controller.lock`，保存所有权元数据。锁元数据包含 `{pid,started_at,hostname,socket}`，Linux 另存内核 `boot_id` 与 `/proc/self/stat` 的进程启动时刻 `proc_start`。POSIX 为每个持有者绑定权限 `0600` 的唯一 `.ctl-<随机值>.sock` 探针；元数据只存文件名，探测时从当前根目录解析，支持共享卷在不同容器中的不同挂载点。连接成功即拒绝启动，报 `Another control plane instance holds this task root (pid ...)`，不依赖 PID namespace；只有探针返回 ECONNREFUSED 或 ENOENT 才允许接管。权限错误、超时、无效锁和未知状态均拒绝接管。旧格式锁若有 `.controller.lock.sock` 也优先探测，否则沿用 PID 检查：PID 存活或 EPERM 拒绝，仅 ESRCH 允许接管。关闭仅删除文件身份、PID 与 started_at 均属于本实例的锁，并关闭自身唯一探针，避免关闭旧实例时删除后继实例的 socket。嵌入的 `createTaskApi` / `createTaskApiController` 不自动加锁，嵌入方若共享持久根，应显式调用 `acquireLock()` 并在监听前 `reconcile()`。
 
 接管陈旧锁期间使用同为 `0600` 的 `.controller.lock.recovery` 独占文件保存 `{pid,started_at}`，串行化再次核对、删除与重建，防止两个接管者都获锁。正常结束会删除该文件；接管途中崩溃留下它时保守拒绝再次接管，错误提示要求操作者核实旧实例和接管进程都已停止，再移除残留恢复锁。不会自动删除恢复锁并递归抢占。
 
-PID 存活检测依赖同一 PID namespace；不提供跨 namespace 的进程识别。Docker 容器通常复用 PID 1，容器崩溃后新容器可能将旧锁 PID 判为存活而拒绝启动。此时必须由操作者确认旧实例已停止且没有共享该根的控制器，再清理残留 `.controller.lock`（及存在的恢复锁）后重启；不能只凭容器内 PID 判定跨容器所有权。
+Docker 重启后即使新旧进程都为 PID 1，旧探针已无内核监听者，因此可经恢复锁安全接管；不会仅因 `pid === process.pid` 删除锁。探针路径超过 104 字节时明确拒绝启动，应缩短控制器视角的任务根目录。Windows 使用任务根派生的本地命名管道，不将其作为 Linux 可挂载 socket。没有探针的旧格式锁仍受 PID namespace 限制：如 PID 被复用，必须由操作者确认旧持有者已停止后再清理旧锁。
 
 `jobs.reconcile()` 在监听前清理 `<root>/.uploads` 内的遗留暂存项，不跟随目录链接。此操作只用于没有上传在途的启动阶段，不能作为在线清理命令调用。
 
@@ -724,7 +724,7 @@ npm run task-api:prune -- --root /data/jobs --max-age-hours 168 --dry-run
 node dist/task-api/prune.js --root /data/jobs --max-age-hours 168
 ```
 
-`--root` 默认 `DIAGENT_TASK_API_ROOT || 'diagent-jobs'`；`--max-age-hours` 必填，接受非负有限数字；可选 `--include-paused` 和 `--dry-run`。只删除 completed/failed/cancelled 任务，paused 必须显式包含；要求 cleanupPending 与 stopPending 都不为 true，finished_at 合法且年龄达到阈值。活动、损坏、缺结束时间或仍待回收的记录会跳过。随后清理指向已不存在任务目录的 `.idempotency/*.json`，不删除损坏或非法索引。stdout 仅打印一行 `{deleted:[id],skipped,idempotencyDeleted}`；dry-run 返回预计删除项与索引数而保留文件。不会自动运行保留策略，也不处理嵌入选项 brokerSocketDir 指向的外部目录。
+`--root` 默认 `DIAGENT_TASK_API_ROOT || 'diagent-jobs'`；`--max-age-hours` 必填，接受非负有限数字；可选 `--include-paused` 和 `--dry-run`。只删除 completed/failed/cancelled 任务，paused 必须显式包含；要求 cleanupPending 与 stopPending 都不为 true，finished_at 合法且年龄达到阈值。活动、损坏、缺结束时间或仍待回收的记录会跳过。随后清理指向已不存在任务目录的 `.idempotency/*.json`，删除前必须验证完整索引：`version === 1`、合法 `key`（1–128 位字母数字或 `._:-`）、UUID `task_id`、64 位十六进制 `fingerprint` 和合法字符串 `created_at`；缺字段、损坏或非法索引保留。stdout 仅打印一行 `{deleted:[id],skipped,idempotencyDeleted}`；dry-run 返回预计删除项与索引数而保留文件。不会自动运行保留策略，也不处理嵌入选项 brokerSocketDir 指向的外部目录。
 
 ## 本地验证与平台限制
 

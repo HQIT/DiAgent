@@ -41,7 +41,7 @@
 | 子 Agent | 具名配置加载 `subagent`、`subagent-spawn-in-process`、`tool-subagent-control`，通过 `delegate_<name>` 调用，关闭泛化 `tool-subagent`。Chat 和显式无子 Agent 的 Task 关闭整个能力包。 |
 | 业务事件 | `diagent-publish-event`，附带本次允许的事件发布凭据。 |
 
-初期由 DiAgent 内置这两套默认配置。受管 Chat、常驻 A2A 和一次性 Task 从 DiOS 的 `capabilities.diagent_tools` 取得名单，映射到各入口的 `tool_selection.tool_ids`。一次性 Task 可显式选择 Skills、MCP 和事件发布，模型代理与刷新均开启时也可选择 Shell 和文件工具。MCP 继续由 E2AG 签发单任务授权。省略字段沿用各入口的兼容默认值，显式空名单只做问答。DiOS 按对话轮次和任务终态撤销模型授权。开启 Task 刷新后，由独立 UID 的本地推理代理在访问令牌过期时向 DiOS 换发，DiOS 继续使用任务原有的模型绑定、调用额度和绝对截止。可复用业务配置的新增、保存和分配由后续 DiOS 实现。
+初期由 DiAgent 内置这两套默认配置。受管 Chat、常驻 A2A 和一次性 Task 从 DiOS 的 `capabilities.diagent_tools` 取得名单，映射到各入口的 `tool_selection.tool_ids`。一次性 Task 可显式选择 Skills、MCP 和事件发布，模型代理（Unix socket 或刷新路径）开启时也可选择 Shell 和文件工具。MCP 继续由 E2AG 签发单任务授权。省略字段沿用各入口的兼容默认值，显式空名单只做问答。DiOS 按对话轮次和任务终态撤销模型授权。开启 Task 刷新后，由独立 UID 的本地推理代理在访问令牌过期时向 DiOS 换发，DiOS 继续使用任务原有的模型绑定、调用额度和绝对截止。可复用业务配置的新增、保存和分配由后续 DiOS 实现。
 
 迁移时先用旧入口的兼容映射覆盖已验收的行为。例如旧 task 入口仍有默认启用事件的约定，切换到零业务工具的基础前要把这项能力显式写入旧调用的配置。先验证纯文本请求工具列表为空，再用同一个镜像分别运行任务与 Chat，确认两边都只看到各自授权的工具。
 

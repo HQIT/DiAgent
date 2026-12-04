@@ -54,6 +54,20 @@ function socketCall(broker, body = {}, grant = broker.localGrant, path = '/tools
 }
 
 const tool = { name: 'lookup', description: '查询业务记录', parameters: { type: 'object' }, webhook_url: 'https://business.example/lookup' };
+
+for (const [status, body] of [[401, { secret: 'private' }], [400, { message: '' }], [403, ['private']], [502, 'private']]) {
+  test('JSON webhook errors without a permitted message use a fixed fallback for HTTP ' + status, async t => {
+    const { dir } = await fixture(t);
+    const { HostToolLedger } = await import('../dist/task-api/host-tools.js');
+    const ledger = await HostToolLedger.open(dir);
+    const result = await ledger.call({ call_id: 'safe-error', tool: 'lookup', arguments: {} }, new AbortController().signal, {
+      taskId: 'task-id', policies: [{ ...tool, timeout_ms: 30000, max_calls: 1, side_effect: 'readonly' }],
+      fetchImpl: async () => Response.json(body, { status }),
+    });
+    assert.equal(result.body.message, 'Host tool webhook returned HTTP ' + status);
+    assert.doesNotMatch(await readFile(join(dir, 'host-tool-ledger.json'), 'utf8'), /private|secret/);
+  });
+}
 const modelPool = { has: alias => alias === 'primary', resolve: alias => ({ alias, provider: 'openai', model: 'upstream', baseURL: 'https://model.example/v1', apiKey: 'upstream-secret' }) };
 async function fixture(t, policy = {}, task = { tool_selection: { tool_ids: ['read'] } }) {
   await mkdir('.cache', { recursive: true });

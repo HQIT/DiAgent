@@ -21,12 +21,12 @@ export function eventCursor(query: URLSearchParams, header?: string | string[]):
 
 async function openLog(path: string): Promise<FileHandle | undefined> {
   try {
-    if (!(await lstat(dirname(path))).isDirectory()) throw new TaskApiError(500, 'Invalid task event directory');
-    const info = await lstat(path);
-    if (!info.isFile() || info.nlink !== 1) throw new TaskApiError(500, 'Invalid task event file');
+    if (!(await lstat(dirname(path), { bigint: true })).isDirectory()) throw new TaskApiError(500, 'Invalid task event directory');
+    const info = await lstat(path, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n) throw new TaskApiError(500, 'Invalid task event file');
     const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    const opened = await file.stat();
-    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== info.ino || opened.dev !== info.dev) {
+    const opened = await file.stat({ bigint: true });
+    if (!opened.isFile() || opened.nlink !== 1n || opened.ino !== info.ino || opened.dev !== info.dev) {
       await file.close();
       throw new TaskApiError(500, 'Task event file changed while opening');
     }
@@ -45,13 +45,15 @@ class NdjsonTail {
     const file = await openLog(this.path);
     if (!file) return;
     try {
-      const info = await file.stat();
+      const info = await file.stat({ bigint: true });
       const identity = info.dev + ':' + info.ino;
       if ((this.#identity !== undefined && identity !== this.#identity) || info.size < this.#offset) throw new TaskApiError(500, 'Task event file was replaced or truncated');
+      if (info.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new TaskApiError(500, 'Task event file exceeds safe cursor range');
+      const size = Number(info.size);
       this.#identity = identity;
       const buffer = Buffer.alloc(64 * 1024);
-      while (this.#offset < info.size && !signal.aborted) {
-        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, info.size - this.#offset), this.#offset);
+      while (this.#offset < size && !signal.aborted) {
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - this.#offset), this.#offset);
         if (!bytesRead) break;
         this.#offset += bytesRead;
         this.#remaining += this.#decoder.write(buffer.subarray(0, bytesRead));

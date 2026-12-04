@@ -12,6 +12,44 @@ import { createTaskApiController } from '../dist/task-api/server.js';
 import * as artifacts from '../dist/task-api/artifacts.js';
 import { HostToolLedger } from '../dist/task-api/host-tools.js';
 
+for (const pid of [1, process.pid]) {
+  test('root lock refuses a live socket owner with pid ' + pid, async t => {
+    const root = await scratch(t);
+    const socket = process.platform === 'win32' ? '\\\\.\\pipe\\lock-' + randomUUID() : join(root, '.controller.lock.sock');
+    const server = createServer(connection => connection.destroy());
+    await new Promise((accept, reject) => { server.once('error', reject); server.listen(socket, accept); });
+    t.after(() => new Promise(accept => server.close(accept)));
+    await writeFile(join(root, '.controller.lock'), JSON.stringify({ pid, socket }));
+    const kill = t.mock.method(process, 'kill', () => { throw Object.assign(new Error('foreign namespace'), { code: 'ESRCH' }); });
+    const { TaskRootLock } = await import('../dist/task-api/root-lock.js');
+    const lock = new TaskRootLock(root);
+    t.after(() => lock.release());
+    await assert.rejects(lock.acquire(), /Another control plane instance/);
+    kill.mock.restore();
+  });
+}
+
+test('root lock probes the shared volume at the local mount path', { skip: process.platform === 'win32' }, async t => {
+  const root = await scratch(t);
+  const server = createServer(connection => connection.destroy());
+  await new Promise((accept, reject) => { server.once('error', reject); server.listen(join(root, '.controller.lock.sock'), accept); });
+  t.after(() => new Promise(accept => server.close(accept)));
+  await writeFile(join(root, '.controller.lock'), JSON.stringify({ pid: process.pid, socket: '/other-container/jobs/.controller.lock.sock' }));
+  const { TaskRootLock } = await import('../dist/task-api/root-lock.js');
+  const lock = new TaskRootLock(root);
+  t.after(() => lock.release());
+  await assert.rejects(lock.acquire(), /Another control plane instance/);
+});
+
+test('root lock and retention reclaim a dead socket despite a reused current pid', async t => {
+  const root = await scratch(t);
+  const socket = process.platform === 'win32' ? '\\\\.\\pipe\\dead-' + randomUUID() : join(root, '.controller.lock.sock');
+  await writeFile(join(root, '.controller.lock'), JSON.stringify({ pid: process.pid, socket }));
+  const { pruneTerminalTasks } = await import('../dist/task-api/prune.js');
+  assert.deepEqual(await pruneTerminalTasks(root, { maxAgeMs: 0 }), { deleted: [], skipped: 0, idempotencyDeleted: 0 });
+  await assert.rejects(lstat(join(root, '.controller.lock')), { code: 'ENOENT' });
+});
+
 async function scratch(t) {
   await mkdir('.cache', { recursive: true });
   const dir = await mkdtempDisposable(resolve('.cache/hardening-'));
@@ -250,6 +288,37 @@ test('simultaneous submissions with one key create one task', async t => {
   assert.equal(starts, 1);
 });
 
+test('queries and cancellation respect launch protection during submission index persistence', async t => {
+  const fx = await apiFixture(t);
+  fx.docker.stop = async () => {};
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const originalOpen = filesystem.open;
+  const opening = t.mock.method(filesystem, 'open', async (target, ...args) => {
+    if (String(target).includes('.idempotency')) { entered.resolve(); await release.promise; }
+    return originalOpen(target, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { release.resolve(); opening.mock.restore(); syncBuiltinESMExports(); });
+  const submission = fx.jobs.submitOnce({ profile: 'reviewer', prompt: 'Review', files: {} }, [], 'persist-window');
+  await entered.promise;
+  const listing = await (await fx.request('/v1/tasks')).json();
+  const id = listing.tasks[0].id;
+  let cancelled = false;
+  const query = fx.jobs.get(id);
+  const cancellation = fx.jobs.cancel(id).then(record => { cancelled = true; return record; });
+  const duringPersistence = await query;
+  const earlyCancellation = cancelled;
+  const active = fx.jobs.activeCount();
+  release.resolve();
+  await submission;
+  assert.equal((await cancellation).status, 'cancelled');
+  assert.equal((await fx.jobs.get(id)).status, 'cancelled');
+  assert.equal(duringPersistence.status, 'starting');
+  assert.equal(earlyCancellation, false);
+  assert.equal(active, 1);
+});
+
 test('garbage-collected tasks allow the same key to create a fresh task', async t => {
   const fx = await apiFixture(t);
   const headers = { 'Idempotency-Key': 'expired' };
@@ -369,7 +438,7 @@ test('retention dry runs predict paused deletion and preserve task and index fil
   const task = await storedTask(root, { status: 'paused' });
   await mkdir(join(root, '.idempotency'));
   const index = join(root, '.idempotency', 'c'.repeat(64) + '.json');
-  await writeFile(index, JSON.stringify({ version: 1, task_id: task.id }));
+  await writeFile(index, JSON.stringify({ version: 1, key: 'retention', task_id: task.id, fingerprint: 'd'.repeat(64), created_at: task.created_at }));
   const { pruneTerminalTasks } = await import('../dist/task-api/prune.js');
   const summary = await pruneTerminalTasks(root, { maxAgeMs: 0, includePaused: true, dryRun: true, now: Date.parse(task.finished_at) });
   assert.deepEqual(summary.deleted, [task.id]);
@@ -378,6 +447,20 @@ test('retention dry runs predict paused deletion and preserve task and index fil
   assert.equal((await lstat(index)).isFile(), true);
   assert.deepEqual((await pruneTerminalTasks(root, { maxAgeMs: 0, includePaused: true })).deleted, [task.id]);
 });
+
+for (const [name, fields] of [['partial', {}], ['missing key', { key: undefined }], ['invalid key', { key: 'invalid key' }], ['missing fingerprint', { fingerprint: undefined }], ['invalid fingerprint', { fingerprint: 'invalid' }], ['missing creation time', { created_at: undefined }], ['invalid creation time', { created_at: 'invalid' }]]) {
+  test('retention preserves partial or corrupt submission indexes: ' + name, async t => {
+    const root = await scratch(t);
+    await mkdir(join(root, '.idempotency'));
+    const index = join(root, '.idempotency', 'e'.repeat(64) + '.json');
+    const raw = Object.keys(fields).length ? { version: 1, key: 'retention', task_id: randomUUID(), fingerprint: 'd'.repeat(64), created_at: '2020-01-01', ...fields } : { version: 1, task_id: randomUUID() };
+    const contents = JSON.stringify(raw);
+    await writeFile(index, contents);
+    const { pruneTerminalTasks } = await import('../dist/task-api/prune.js');
+    assert.equal((await pruneTerminalTasks(root, { maxAgeMs: 0 })).idempotencyDeleted, 0);
+    assert.equal(await readFile(index, 'utf8'), contents);
+  });
+}
 
 test('retention refuses to run while a controller holds the root lock', async t => {
   const fx = await apiFixture(t);
@@ -444,6 +527,32 @@ test('artifact opening rejects an inode replaced between lstat and open and clos
   t.after(() => { mock.mock.restore(); stat.mock.restore(); syncBuiltinESMExports(); });
   const result = artifacts.openArtifact(root, ['run-safe', 'report.txt']).then(async artifact => { await artifact.handle.close(); return artifact; });
   await assert.rejects(result, { status: 404 });
+  await assert.rejects(opened.stat(), { code: 'EBADF' });
+});
+
+test('trace opening detects replacement inodes that collide as Number', async t => {
+  const root = await scratch(t);
+  const path = join(root, 'events.ndjson');
+  await writeFile(path, '{"seq":1,"type":"started"}\n');
+  const originalOpen = filesystem.open;
+  const originalLstat = filesystem.lstat;
+  const collision = info => { info.ino = 9007199254740992; return info; };
+  const stat = t.mock.method(filesystem, 'lstat', async (target, options) => options?.bigint ? originalLstat(target, options) : collision(await originalLstat(target, options)));
+  let opened;
+  const opening = t.mock.method(filesystem, 'open', async (target, ...args) => {
+    if (target !== path) return originalOpen(target, ...args);
+    await rename(path, path + '.old');
+    await writeFile(path, '{"seq":2,"type":"started"}\n');
+    opened = await originalOpen(target, ...args);
+    const originalStat = opened.stat.bind(opened);
+    t.mock.method(opened, 'stat', async options => options?.bigint ? originalStat(options) : collision(await originalStat(options)));
+    return opened;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { opening.mock.restore(); stat.mock.restore(); syncBuiltinESMExports(); });
+  const { traceSnapshot } = await import('../dist/task-api/stream.js');
+  const response = { writeHead() {}, once() {}, removeListener() {}, write() { return true; }, end() {} };
+  await assert.rejects(traceSnapshot(response, path, 0, 'task', false), { status: 500 });
   await assert.rejects(opened.stat(), { code: 'EBADF' });
 });
 

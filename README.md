@@ -167,7 +167,7 @@ DSH 初始化包含插件装配及首轮工具发现，等待上限为 30 秒；
 
 任务内可通过 `publish_event` 向 DiOS 提交事件。插件先检查事件目录和来源规则，每次工具调用最多提交一次，且不会重试。部署环境用 `DIOS_API` 指定 DiOS 地址，默认 `http://backend:8000`。插件可从任务容器环境读取专用于事件 API 的 `DIAGENT_EVENT_ACCESS_TOKEN`，以 Bearer 形式发送。全局令牌 `DIOS_ACCESS_TOKEN` 只配置在 DiOS backend。启用该鉴权的环境需要先接通限权事件凭据或可信网关，并验证实际注入和发布行为。
 
-独立部署时，在启动 DiAgent 的环境设置 `DIAGENT_ENABLE_DIOS_EVENTS=false`，模型的工具列表中就不会出现 `publish_event`。该变量只接受 `true` 和 `false`，其他值会在任务启动时报告配置错误。省略时默认启用，以兼容现有 DiOS 任务。
+独立部署时，在启动 DiAgent 的环境设置 `DIAGENT_ENABLE_DIOS_EVENTS=false`，模型的工具列表中就不会出现 `publish_event`。该变量只接受 `true` 和 `false`，其他值会在任务启动时报告配置错误。省略时，设置了 `DIAGENT_TASK_PROTOCOL_DIR` 或 `DIAGENT_TASK_MODEL_SOCKET` 的协议任务默认禁用；仅旧式非协议任务默认启用，以兼容现有 DiOS 任务。
 
 可选的 `task.max_tool_rounds` 为正整数。模型在同一步尝试一个或多个工具调用时，共用一个轮次额度。超额的调用会在执行前被拒绝，模型仍可根据已有结果完成回答。模型若持续尝试，任务仍受 `task.recursion_limit` 和运行超时限制。
 
@@ -188,7 +188,7 @@ Linux 一次性任务提供旧名 `shell(command, cwd?, timeout?)`。相对工�
 旧 Git 工作流可通过容器环境注入 `GIT_PLATFORM_TOKEN`。DiAgent 仅在兼容 `shell` 委派的 Bash 调用中显式注入该值。任务工作区的 `.env` 无法为它提供值。执行的脚本应避免把凭据写入输出或文件。
 
 当前任务接入与部署见 [控制平面](docs/control-plane.md)，执行器结果与退出语义见 [Task 协议](docs/task-protocol.md)。
-已退役的 Python runner、触发器和旧配置示例请查阅 Git 历史。
+双轨切换期间，旧 Python `app/`、触发器、配置示例和 `.github/workflows/build-image.yml` 仍保留在仓库，供存量部署与回滚使用。
 
 ## License
 

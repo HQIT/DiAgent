@@ -1,14 +1,14 @@
 # AI4R Reviewer 切换与回滚验收
 
-供目标环境操作者验收 TypeScript + DSH 两张镜像。先确认试点覆盖的任务，再分别切换一次性任务与常驻服务。已有本地结果见 [v0.1 待办](TODO.md)。
+供目标环境操作者验收 TypeScript + DSH 的任务、常驻服务与独立控制平面三类镜像。先确认试点覆盖的任务，再分别切换一次性任务与常驻服务。已有本地结果见 [v0.1 待办](TODO.md)。
 
-## 发布 task 和 service 镜像
+## 发布 task、service 和 control 镜像
 
-`Build DSH images` 工作流在同一次运行中构建和测试 Linux amd64 的 `task` 与 `service` 两张镜像。工作流进入默认分支后，由仓库操作者在 Actions 选择包含已验收改动的源码版本，手动运行工作流并启用 `publish`。记录运行的完整 SHA，并从同一次成功运行的摘要中抄录 `agent-task`、`agent-service` 各自的仓库 digest。工作流按执行它的仓库发布 `dsh-<完整 Git SHA>` 标签。原有 `Build Docker Image` 工作流仍从 Python Dockerfile 生成 `latest`。为回滚分别记录当前 task、service 的完整镜像引用和实际镜像 ID。
+`Build DSH images` 工作流在同一次运行中构建和测试 Linux amd64 的 `task-base`、`service` 与 `control` 三张镜像，分别发布为 `agent-task`、`agent-service` 与 `agent-control`。`control` 使用 Node 24、`yaml` 和静态 Docker CLI，负责 HTTP/SSE 调度与模型 broker，不含 DSH 运行时。工作流进入默认分支后，由仓库操作者在 Actions 选择包含已验收改动的源码版本，手动运行工作流并启用 `publish`。记录运行的完整 SHA，并从同一次成功运行的摘要中抄录 `agent-task`、`agent-service`、`agent-control` 各自的仓库 digest。工作流按执行它的仓库发布 `dsh-<完整 Git SHA>` 标签。原有 `Build Docker Image` 工作流仍从 Python Dockerfile 生成 `latest`。为回滚分别记录当前 task、service 的完整镜像引用和实际镜像 ID。
 
 验收主机按 digest 拉取镜像。通过部署的 Compose 环境配置，把任务镜像完整引用交给 `DIOS_DIAGENT_IMAGE`，把常驻镜像完整引用交给 `DIOS_DIAGENT_SERVICE_IMAGE`。两者可以分别切换。先按本文完成任务镜像验收。常驻镜像在功能兼容项完成后切换，切换时需要把复用中的旧常驻 Agent 容器重新创建。
 
-使用独立任务 API 的部署，在同一待发布提交上运行 `npm run test:task-api`。现有镜像工作流覆盖容器内的一次性任务、事件插件和常驻服务，宿主机独立 API 的测试单独运行。
+使用独立任务 API 的部署，在同一待发布提交上运行 `npm run test:task-api`。镜像工作流覆盖一次性任务、事件插件、常驻服务及 control 的独立 API 测试；control 的最小依赖清单由 `tests/task-api-control-runtime.test.mjs` 验证。控制平面的部署与回滚按 [控制平面文档](control-plane.md) 验收。
 
 ## 核对存量配置
 
@@ -46,7 +46,7 @@ for agent in agents:
 
 ## 准备固定版本的候选镜像
 
-当前源码的构建目标为 `task-base` 和 `service`，`office-task` 是任务兼容别名。下方 `task` 命令仅适用于示例指定的历史提交；构建当前版本时使用 [README](../README.md#typescript--dsh-一次性任务试点) 中的 Compose 命令。
+当前源码的构建目标为 `task-base`、`service` 和 `control`，`office-task` 是任务兼容别名。下方 `task` 命令仅适用于示例指定的历史提交；构建当前版本时使用 [README](../README.md#typescript--dsh-一次性任务试点) 中的 Compose 命令。
 
 下面用已验证的参考提交 `d9984e4e0f2a2d1bbd7b5435613040e9522c0177` 演示手动构建 `task`，供本地演练。Docker 基础镜像和系统包可能随时间变化，正式验收使用发布工作流记录的 digest。以下以 Linux x86_64 为例，先确认验收主机的 Docker 架构。
 

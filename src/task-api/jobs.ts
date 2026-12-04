@@ -209,12 +209,13 @@ export class TaskJobs {
       for (const file of files) await rename(file.path, join(workspace, file.name));
       await writeFile(config, JSON.stringify(loaded.taskConfig), { mode: 0o600, flag: 'wx' });
       const record: TaskRecord = { id, profile: input.profile, status: 'starting', ...(loaded.pauseOnLimit ? { pause_on_limit: true } : {}), trace_level: loaded.traceLevel, trace_stream_tokens: loaded.traceStreamTokens, created_at: new Date().toISOString() };
-      await this.#save(record, false, { pauseOnLimit: loaded.pauseOnLimit, image, imageId, modelSource: loaded.modelSource, taskOptions: this.#taskOptions(loaded) });
-      if (submission) await saveSubmission(this.#root, { version: 1, ...submission, task_id: id, created_at: record.created_at });
-      persisted = true;
+      // 状态一旦可被列表发现，查询与取消必须已经受到启动屏障保护。
       this.#active.add(id);
       this.#launching.add(id);
       this.#launchWait.set(id, new Promise(resolve => this.#launchFinished.set(id, resolve)));
+      await this.#save(record, false, { pauseOnLimit: loaded.pauseOnLimit, image, imageId, modelSource: loaded.modelSource, taskOptions: this.#taskOptions(loaded) });
+      if (submission) await saveSubmission(this.#root, { version: 1, ...submission, task_id: id, created_at: record.created_at });
+      persisted = true;
       this.#updateSweep();
       const resources: TaskResourceLimits = { ...this.options.defaultResources };
       const limits = loaded.resources;
@@ -244,8 +245,9 @@ export class TaskJobs {
       this.#endLaunch(id);
       return running;
     } catch (error) {
-      this.#endLaunch(id);
       if (!persisted) {
+        this.#active.delete(id);
+        this.#updateSweep();
         await this.#brokers.get(id)?.close();
         this.#brokers.delete(id);
         this.#usesBroker.delete(id);
@@ -253,7 +255,7 @@ export class TaskJobs {
         if (protocolDir !== join(dir, 'control')) await rm(protocolDir, { recursive: true, force: true });
       }
       throw error;
-    }
+    } finally { this.#endLaunch(id); }
   }
 
   #taskOptions(loaded: LoadedTaskProfile): StoredJob['taskOptions'] {

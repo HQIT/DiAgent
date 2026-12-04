@@ -31,6 +31,32 @@ function tokenUsage(value: unknown): Omit<TaskUsage, 'model_requests'> | undefin
   return { prompt_tokens: prompt_tokens as number, completion_tokens: completion_tokens as number, total_tokens: total_tokens as number };
 }
 
+/** 错误先有界收集再脱敏，避免跨分块凭据穿透；超限时只返回固定错误。 */
+async function sanitizedErrorBody(result: Response, apiKey?: string): Promise<string> {
+  const limit = 64 * 1024;
+  const fallback = JSON.stringify({ error: 'Upstream model request failed' });
+  const reader = result.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > limit) { await reader.cancel(); return fallback; }
+      chunks.push(next.value);
+    }
+  } finally { reader.releaseLock(); }
+  let text = Buffer.concat(chunks).toString('utf8');
+  if (apiKey) {
+    const secrets = new Set([apiKey, encodeURIComponent(apiKey), JSON.stringify(apiKey).slice(1, -1),
+      Buffer.from(apiKey).toString('base64'), Buffer.from(apiKey).toString('base64url')]);
+    for (const secret of [...secrets].sort((a, b) => b.length - a.length)) text = text.split(secret).join('[REDACTED]');
+  }
+  return Buffer.byteLength(text) <= limit ? text : fallback;
+}
+
 /** 监听私有 socket；文件路径超过 AF_UNIX 上限时要求部署方缩短状态根目录。 */
 export async function openTaskBroker(options: {
   socketPath: string;
@@ -122,6 +148,11 @@ export async function openTaskBroker(options: {
           ...(upstream.apiKey && upstream.apiKey !== 'not-needed' ? { Authorization: 'Bearer ' + upstream.apiKey } : {}) },
       });
       const contentType = result.headers.get('content-type') ?? 'application/json';
+      if (!result.ok) {
+        const text = await sanitizedErrorBody(result, upstream.apiKey);
+        response.writeHead(result.status, { 'Content-Type': contentType }).end(text);
+        return;
+      }
       const sse = contentType.includes('text/event-stream');
       const json = contentType.includes('application/json');
       const decoder = new TextDecoder();
