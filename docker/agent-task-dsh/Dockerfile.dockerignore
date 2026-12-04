@@ -1,0 +1,9 @@
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/
+!src/**
+!docker/
+!docker/agent-task-dsh/
+!docker/agent-task-dsh/prune-runtime.mjs

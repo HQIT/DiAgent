@@ -1,17 +1,20 @@
-# 两种运行模式：
+# 三种运行模式：
 #   任务模式: docker compose up agent-task
 #   服务模式: docker compose up agent-service
+#   控制平面: docker compose up agent-control
 
 services:
   # ---- 任务模式（一次性执行） ----
   agent-task:
     build:
       context: .
-      dockerfile: docker/agent-task/Dockerfile
-    image: agent-task:v0.1.0
+      dockerfile: docker/agent-task-dsh/Dockerfile
+      target: task-base
+    image: dios-diagent-task:dsh-dev
     container_name: agent-task
     environment:
-      TASK_CONFIG: /workspace/agent-task.json
+      TASK_CONFIG: /workspace/agent-task.dsh.json
+      LLM_OPENAI_API_KEY: ${LLM_OPENAI_API_KEY:-}
       OUTPUT_DIR: /workspace/output
       TRIGGER_MODE: once
     volumes:
@@ -22,17 +25,17 @@ services:
   agent-service:
     build:
       context: .
-      dockerfile: docker/agent-service/Dockerfile
-    image: agent-service:v0.1.0
+      dockerfile: docker/agent-task-dsh/Dockerfile
+      target: service
+    image: dios-diagent-service:dsh-dev
     container_name: agent-service
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       AGENT_WORKSPACE: /workspace
-      MCP_CONFIG_PATH: /workspace/mcp_servers.json
-      LLM_DEFAULT_MODEL: ${LLM_DEFAULT_MODEL:-qwen2.5-14b}
+      LLM_DEFAULT_MODEL: ${LLM_DEFAULT_MODEL:-}
       LLM_MODELS_CONFIG_PATH: /workspace/models.yaml
-      SKILLS_DIR: skills
+      LLM_OPENAI_API_KEY: ${LLM_OPENAI_API_KEY:-}
     volumes:
       - ./workspace:/workspace
     restart: unless-stopped
@@ -41,3 +44,49 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  # ---- 独立任务控制平面（DooD） ----
+  agent-control:
+    build:
+      context: .
+      dockerfile: docker/agent-task-dsh/Dockerfile
+      target: control
+    image: dios-diagent-control:dsh-dev
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      DIAGENT_TASK_API_HOST: 0.0.0.0
+      DIAGENT_TASK_API_ROOT: /data/jobs
+      DIAGENT_TASK_API_TOKEN: ${DIAGENT_TASK_API_TOKEN:-}
+      DIAGENT_TASK_JOBS_VOLUME: diagent-control-jobs
+      DIAGENT_TASK_PROFILES_DIR: /data/profiles
+      DIAGENT_TASK_HOST_PROFILES_DIR: ${DIAGENT_TASK_HOST_PROFILES_DIR:-/var/lib/diagent/profiles}
+      DIAGENT_MODELS_CONFIG_PATH: /data/models.yaml
+      REVIEW_MODEL_API_KEY: ${REVIEW_MODEL_API_KEY:-}
+      DIAGENT_TASK_IMAGE: ${DIAGENT_TASK_IMAGE:-dios-diagent-task:dsh-dev}
+      DIAGENT_TASK_DOCKER_NETWORK: ${DIAGENT_TASK_DOCKER_NETWORK:-}
+    volumes:
+      - diagent-control-jobs:/data/jobs
+      - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: ${DIAGENT_CONTROL_PROFILES_PATH:-${DIAGENT_TASK_HOST_PROFILES_DIR:-/var/lib/diagent/profiles}}
+        target: /data/profiles
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DIAGENT_CONTROL_MODELS_CONFIG_PATH:-./models.yaml}
+        target: /data/models.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  diagent-control-jobs:
+    name: diagent-control-jobs

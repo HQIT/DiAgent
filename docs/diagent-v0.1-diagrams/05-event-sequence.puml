@@ -1,0 +1,73 @@
+@startuml
+title 05  业务事件发布 · publish_event 插件与 DiOS 路由
+skinparam backgroundColor #F9FBFE
+skinparam defaultFontName Microsoft YaHei
+skinparam defaultFontColor #14273E
+skinparam ArrowColor #446483
+skinparam Shadowing false
+skinparam roundcorner 10
+skinparam packageStyle rectangle
+skinparam componentStyle uml2
+skinparam componentBorderColor #7595B4
+skinparam nodeBorderColor #7896B2
+skinparam databaseBorderColor #7896B2
+skinparam artifactBorderColor #7896B2
+skinparam sequence {
+  ParticipantBackgroundColor #E0EDFF
+  ParticipantBorderColor #7595B4
+  LifeLineBorderColor #94A9BF
+  GroupBackgroundColor #EDF7F3
+  GroupBorderColor #8EADA2
+}
+hide footbox
+autonumber
+participant "Task / Chat profile" as Profile
+participant "DSH Agent" as Agent
+participant "diagent-publish-event" as Plugin
+participant "DiOS 事件 API" as API
+participant "DiOS 审批 / 路由 / 调度" as Router
+
+note over Profile, Plugin
+  Task 协议 / socket 模式默认关闭 DIAGENT_ENABLE_DIOS_EVENTS；显式名单需授予 publish_event。
+  开关 true 可启用，false 禁用；省略名单的旧 Task 保留兼容默认。
+  agent-control 固定传 false；Chat 按 tool_selection 授权并遵循部署开关。
+end note
+Profile -> Plugin : 启用时注册 publish_event 工具
+Agent -> Plugin : {event_type, source, subject?, data?}
+note over Plugin, API
+  DIOS_API 指定基础地址；DIAGENT_EVENT_ACCESS_TOKEN 以专用 Bearer 发送。
+  全局 DIOS_ACCESS_TOKEN 留在 DiOS backend；插件不读取它。
+  所有请求禁止重定向；本次调用不自动重试。
+end note
+Plugin -> API : GET /api/os/events/catalog（20 秒）
+API --> Plugin : event_types
+alt event_type 未注册
+  Plugin --> Agent : [publish_event rejected]；不提交事件
+else 已注册
+  Plugin -> API : GET /api/os/connectors/source-patterns（20 秒）
+  API --> Plugin : source_pattern + event_types
+  Plugin -> Plugin : fnmatch 风格匹配来源\n核对该来源允许发布此事件类型
+  alt 来源无匹配或事件类型未获准
+    Plugin --> Agent : [publish_event rejected]；不提交事件
+  else 检查通过
+    Plugin -> API : 单次 POST /api/os/events/manual（30 秒）\n{event_type, source, subject, data}
+    API -> Router : 交由 DiOS 按订阅 / 策略处理
+    Router --> API : 发布状态与匹配信息
+    API --> Plugin : status、event_id、matched_agents 等
+    alt dispatched
+      Plugin --> Agent : JSON：ok=true，保留 DiOS 状态
+      note right of Router : 目标 Agent 的任务与产物\n由 DiOS 单独跟踪
+    else approval_required
+      Plugin --> Agent : JSON：ok=true + event_id\nChat 可据此发 event_approval
+    else denied / failed
+      Plugin --> Agent : JSON：ok=false + 有界脱敏 error
+    else 其他字符串状态
+      Plugin --> Agent : 原样保留 status（非 denied / failed 时 ok=true）
+    end
+  end
+end
+note over Plugin, API
+  HTTP / 网络 / JSON 错误返回 [publish_event failed]；取消向 DSH 传播。
+  发布失败不会重发 POST；审批与业务去重属于 DiOS。
+end note
+@enduml
