@@ -2,6 +2,8 @@
 
 DiAgent 在隔离的 Docker 容器中运行基于 TypeScript + DeepSeek Harness（DSH）的智能体执行引擎，提供三张职责清晰的分层镜像与标准 HTTP/SSE 接口，供多套下游业务系统复用。迁移与验收进度见 [v0.1 待办](docs/TODO.md)。
 
+如需验证同一镜像的 DiOS Worker JSONL 与 AG-UI 两个入口，参见[独立 Pydantic AI 样例](templates/pydantic-ai/README.md)。
+
 ## 外部项目如何接入（场景选型）
 
 ### 1. 三张核心镜像

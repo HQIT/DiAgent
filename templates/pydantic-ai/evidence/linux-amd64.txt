@@ -1,0 +1,6 @@
+............Executing <Task pending name='Task-6' coro=<Execute.test_empty_tools() running at /app/tests/test_execution.py:17> cb=[_run_until_complete_cb() at /usr/local/lib/python3.12/asyncio/base_events.py:181] created at /usr/local/lib/python3.12/asyncio/runners.py:100> took 0.121 seconds
+.......
+----------------------------------------------------------------------
+Ran 19 tests in 1.127s
+
+OK

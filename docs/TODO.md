@@ -4,6 +4,12 @@
 
 v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次性任务和在线服务统一使用 DSH，旧镜像仅用于切换验证与回滚。
 
+## Pydantic AI 双入口样例
+
+- [x] 2026-12-15 [独立双入口样例](../templates/pydantic-ai/README.md)完成隔离验收。同一 linux/arm64 镜像运行 Task 与 Service，19 项单测通过，OpenAI 与 Anthropic 模拟端点的双入口烟测通过。现有 DSH 在容器原生文件系统全量回归 988 通过、0 失败、1 跳过。首次目录挂载下 79 项失败及复查命令见[实测记录](../templates/pydantic-ai/evidence/README.md)。
+- [x] 代码评审提出的时限、故障分类、失败时用量保留、SDK 同名 wheel、并发断开和子任务配置问题已复验。HLD 评审后将工具列表作为允许范围，只核验实际调用。Skill 加载使用私有可见性，拒绝客户端提供内部回执。Task 与 Service 复用模型和资源装配，执行与传输协议分离。
+- [ ] 真实 Worker 容器接入、E2AG 审批与核验、共享 Service 的逐轮身份和撤权、真实模型部署待目标平台验收。
+
 ## DSH 集成分支验收
 
 - [x] PR [#12](https://github.com/HQIT/DiAgent/pull/12) 合入 `integration/dsh-runtime`，合并提交 `3f3523f`；分支从 `master` 的 `5e22fb3` 创建，保留 74 个提交历史。
