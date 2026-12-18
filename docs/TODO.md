@@ -4,6 +4,10 @@
 
 v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次性任务和在线服务统一使用 DSH，旧镜像仅用于切换验证与回滚。
 
+## #13 可选 Pydantic AI 适配器
+
+- [x] 13A 平台配置与授权技能。代码和设计评审后，统一使用只读配置，隐藏校验输入并限定技能文件。模板目录执行 `python -m unittest discover -s tests -p test_config.py`，3 项通过。默认 DSH 路径不变，挂载与启动待联验。
+
 ## DSH 集成分支验收
 
 - [x] PR [#12](https://github.com/HQIT/DiAgent/pull/12) 合入 `integration/dsh-runtime`，合并提交 `3f3523f`；分支从 `master` 的 `5e22fb3` 创建，保留 74 个提交历史。
