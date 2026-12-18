@@ -1,4 +1,6 @@
 -r requirements-config.txt
-pydantic-ai-slim==2.81.0
+pydantic-ai-slim[openai]==2.81.0
+openai==3.69.1
+httpx2==2.18.1
 # Install the platform SDK wheel from the reviewed DiOS revision.
 # Required platform wheel: dios-sdk==0.1.23 (not a public index dependency).
