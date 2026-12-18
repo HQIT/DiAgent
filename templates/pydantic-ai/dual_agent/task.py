@@ -117,10 +117,11 @@ async def complete(model, prompt, sid, channel, config, usage):
         return Tool.from_schema(invoke, name, schema.get("description"), schema["inputSchema"],
                                 takes_ctx=True, sequential=True)
 
-    if config.tools:
-        if channel is None:
-            raise ValueError("tool channel required")
+    if config.tools and channel is None:
+        raise ValueError("tool channel required")
+    if channel is not None:
         await channel.ready(sid)
+    if config.tools:
         available = await channel.request("describe", {})
         schemas = {tool["name"]: tool for tool in available["tools"]}
         for name in config.tools:
