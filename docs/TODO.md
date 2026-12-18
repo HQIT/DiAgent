@@ -7,6 +7,8 @@ v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次�
 ## #13 可选 Pydantic AI 适配器
 
 - [x] 13A 平台配置与授权技能。代码和设计评审后，统一使用只读配置，隐藏校验输入并限定技能文件。模板目录执行 `python -m unittest discover -s tests -p test_config.py`，3 项通过。默认 DSH 路径不变，挂载与启动待联验。
+- [x] 13B 任务适配核心。代码和设计评审后，先发 session，再通过 Worker 逐次调用并核验回执。使用 DiOS SDK 0.1.23（52271eb6）、TestModel 和模拟 Worker，输入 2 项、执行 9 项通过。
+- [ ] 受管启动方负责模型准入、配置匹配及终止错误帧。真实 Worker、E2AG 审批与模型联验待完成。
 
 ## DSH 集成分支验收
 
