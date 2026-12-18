@@ -1,6 +1,18 @@
 # DiAgent
 
-DiAgent 在隔离的 Docker 容器中运行基于 TypeScript + DeepSeek Harness（DSH）的智能体执行引擎，提供三张职责清晰的分层镜像与标准 HTTP/SSE 接口，供多套下游业务系统复用。迁移与验收进度见 [v0.1 待办](docs/TODO.md)。
+DiAgent 为 DiOS 适配不同的 Agent 和 Harness。默认实现基于 TypeScript 与 DeepSeek Harness（DSH），提供任务、常驻服务和控制器镜像。[Pydantic AI](templates/pydantic-ai/README.md) 是可选的受管任务适配器。DiOS 负责调度、E2AG 授权和审批。详见 [集成进度](docs/TODO.md)。
+
+## 运行时协作
+
+运行时及适配器 PR 以 `integration/agent-runtime` 为目标。默认分支仍为 `master`。已有功能分支可继续使用，提交 PR 时选择新目标。
+
+本地已有旧集成分支且远程名为 `origin` 时，执行以下命令。仅抓取旧分支的单分支克隆，先执行 `git remote set-branches origin integration/agent-runtime`。使用个人 fork 时，将命令中的 `origin` 换成指向 HQIT/DiAgent 的远程名。
+
+```sh
+git branch -m integration/dsh-runtime integration/agent-runtime
+git fetch origin
+git branch --set-upstream-to=origin/integration/agent-runtime integration/agent-runtime
+```
 
 ## 外部项目如何接入（场景选型）
 

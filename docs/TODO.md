@@ -2,17 +2,19 @@
 
 按 [兼容基线](2026-11-diagent-v0.1-compatibility-baseline.md) 跟踪实现、测试、评审和部署验证。依赖同一入口的功能按顺序推进，每项验收证据在完成后补齐。
 
-v0.1 的交付目标是用 TypeScript + DSH 完整替代现有 DiAgent。一次性任务和在线服务统一使用 DSH，旧镜像仅用于切换验证与回滚。
+运行时集成分支为 `integration/agent-runtime`，本地切换见 [运行时协作](../README.md#运行时协作)。TypeScript + DSH 是默认实现，旧镜像仅用于切换验证与回滚。
 
 ## #13 可选 Pydantic AI 适配器
 
-- [x] 13A 平台配置与授权技能。代码和设计评审后，统一使用只读配置，隐藏校验输入并限定技能文件。模板目录执行 `python -m unittest discover -s tests -p test_config.py`，3 项通过。默认 DSH 路径不变，挂载与启动待联验。
+[#13](https://github.com/HQIT/DiAgent/pull/13) 已拆分关闭。[#14](https://github.com/HQIT/DiAgent/pull/14)、[#15](https://github.com/HQIT/DiAgent/pull/15)、[#16](https://github.com/HQIT/DiAgent/pull/16) 已依次合入，更名时提交为 `c91c53a`。
+
+- [x] 13A 平台配置与授权技能。代码和设计评审后，统一使用只读配置，隐藏校验输入并限定技能文件。模板目录执行 `python -m unittest discover -s tests -p test_config.py`，3 项通过。默认 DSH 路径不变，额外技能目录挂载待联验。
 - [x] 13B 任务适配核心。代码和设计评审后，先发 session，再通过 Worker 逐次调用并核验回执。使用 DiOS SDK 0.1.23（52271eb6）、TestModel 和模拟 Worker，输入 2 项、执行 9 项通过。
 - [x] [13C 受管启动](../templates/pydantic-ai/README.md)。代码和设计评审后补齐通道绑定和唯一终帧，启动 4 项、执行 9 项通过。DiOS 52271eb6 与 ecnu-max 联验通过，独立测试主体批准后 1 次调用，拒绝后 0 次。
 
 ## DSH 集成分支验收
 
-- [x] PR [#12](https://github.com/HQIT/DiAgent/pull/12) 合入 `integration/dsh-runtime`，合并提交 `3f3523f`；分支从 `master` 的 `5e22fb3` 创建，保留 74 个提交历史。
+- [x] PR [#12](https://github.com/HQIT/DiAgent/pull/12) 合入当时的 `integration/dsh-runtime`，合并提交 `3f3523f`；分支从 `master` 的 `5e22fb3` 创建，保留 74 个提交历史。
 - [x] HEAD `7996ed4` 的 [DSH CI](https://github.com/HQIT/DiAgent/actions/runs/47281362012) 通过：Task、Service、Control 三镜像构建及裁剪、Task、Control、Service 测试。本次未发布镜像。
 - [x] 独立代码与 HLD 评审完成，未发现阻断集成分支合并的问题。[评审结论](https://github.com/HQIT/DiAgent/pull/12#issuecomment-7404761364)。
 - [ ] 目标环境切换与兼容验收继续按下方既定清单推进。独立 API 的 `completed` 需结合成果校验；控制器重启时活动 broker 丢失按 `control_plane_restarted` 表达。DiOS 受管入口保持单一任务所有者。
