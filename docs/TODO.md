@@ -6,7 +6,11 @@
 
 ## 统一运行契约 0.2
 
-- [x] P0-05 [DSH 受管取消](../README.md#dsh-受管执行入口)。复用 SDK 关闭与 Task v2 结果。代码和设计评审发现的启动前误占用、超时关闭失败误记终态已修复。Linux 下 7 项[定向测试](../tests/task-result-protocol.test.mjs)通过，含真实 DSH 与 SDK 0.1.23 等待模拟审批时重复取消、停止失败及重放。实际 Worker 与 E2AG 的最终裁决留待 P0-06 联验。
+- [x] P1-10 [按 Attempt 查询结果](../README.md#按-attempt-查询结果)。代码与设计评审发现的回执发布间隙已修复。绑定和回执原子发布，等待回执时返回原身份及 `incomplete`。Linux 下 5 项[定向测试](../tests/task-result-protocol.test.mjs)通过，覆盖原进程存活时重读、审批等待、停止待确认及失败回执。Worker 对接与最终裁决由 DiOS 承接。
+
+  构建后执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed (DSH binds|cancel)" tests/task-result-protocol.test.mjs`。
+
+- [x] P0-05 [DSH 受管取消](../README.md#dsh-受管执行入口)。复用 SDK 关闭与 Task v2 结果。代码和设计评审发现的启动前误占用、超时关闭失败误记终态已修复。Linux 下 7 项[定向测试](../tests/task-result-protocol.test.mjs)通过，含真实 DSH 与 SDK 0.1.23 等待模拟审批时重复取消、停止失败及重放。实际 Worker 与 E2AG 联验见 [DiOS #81](https://github.com/HQIT/DiOS/pull/81)。
 
   构建后在 Linux 执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed (DSH|cancel)" tests/task-result-protocol.test.mjs`。
 

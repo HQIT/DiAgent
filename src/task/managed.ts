@@ -29,6 +29,8 @@ async function waitForWorker(socket: string, session: string, signal: AbortSigna
 }
 
 async function main(env: NodeJS.ProcessEnv) {
+  const query = process.argv[2] === '--get-result';
+  if (process.argv.length !== (query ? 3 : 2)) throw new Error('Unknown operation');
   const { DIOS_RUN_ID: run, DIOS_ATTEMPT_ID: attempt, DIOS_WORK_INPUT: raw,
     DIAGENT_TASK_PROTOCOL_DIR: root, DIAGENT_TASK_RESUME_SESSION: expected } = env;
   if (!run || !attempt || !root || !isAbsolute(root) || !raw || Buffer.byteLength(raw) > 16384) {
@@ -40,13 +42,21 @@ async function main(env: NodeJS.ProcessEnv) {
   }
   const directory = join(root, digest(attempt));
   const binding = join(directory, 'binding.json');
-  const seal = join(directory, 'completed.sha256');
+  const resultPath = join(directory, 'result.json');
   const hash = digest(raw);
   const local = { ...env, DIAGENT_TASK_PROTOCOL_DIR: directory, OUTPUT_DIR: directory,
     DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_PAUSE_ON_LIMIT: 'false' };
   let session_id: string;
+  const receiptFor = (data: string) => digest(JSON.stringify([run, attempt, hash, session_id, digest(data)]));
+  const seal = (status: string) => join(directory, status + '.sha256');
+  const publish = async (file: string, content: string) => {
+    // Only the exclusive directory creator publishes bindings and receipts.
+    await writeFile(file + '.tmp', content, { flag: 'wx' });
+    await rename(file + '.tmp', file);
+  };
   // Only the exclusive directory creator can open (and truncate) the task protocol.
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  if (query && !expected) throw new Error('Missing original session');
+  if (!query) await mkdir(root, { recursive: true, mode: 0o700 });
   let fresh = false;
   if (!expected) {
     try {
@@ -68,7 +78,7 @@ async function main(env: NodeJS.ProcessEnv) {
       if (!isAbsolute(env.DIOS_TOOL_SOCKET)) throw new Error('Invalid Worker channel');
       config.workerMcp = { socket: env.DIOS_TOOL_SOCKET, session: session_id };
     }
-    await writeFile(binding, JSON.stringify({ run, attempt, hash, session_id }), { flag: 'wx' });
+    await publish(binding, JSON.stringify({ run, attempt, hash, session_id }));
     const cancellation = new AbortController();
     const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(1_800_000)]);
     const pending = join(directory, 'stop_pending');
@@ -101,6 +111,7 @@ async function main(env: NodeJS.ProcessEnv) {
       } else {
         await protocol.finish('failed', config, '', 'engine_error');
       }
+      await publish(seal('failed'), receiptFor(await readFile(resultPath, 'utf8')));
       throw error;
     } finally {
       signal.removeEventListener('abort', recordStop);
@@ -112,18 +123,41 @@ async function main(env: NodeJS.ProcessEnv) {
     session_id = saved.session_id;
     if (saved.run !== run || saved.attempt !== attempt || saved.hash !== hash
         || !session_id || (expected && expected !== session_id)) throw new Error('Attempt conflict');
-    emit({ type: 'session', session_id });
+    if (!query) emit({ type: 'session', session_id });
   }
-  const data = await readFile(join(directory, 'result.json'), 'utf8');
+  const identity = { run_id: run, attempt_id: attempt, session_id };
+  const read = (file: string) => readFile(file, 'utf8').catch(error => {
+    if (query && error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  const data = await read(resultPath);
+  if (data === undefined) return emit({ ...identity, status: 'incomplete' });
   const result = JSON.parse(data);
-  if (result.version !== 2 || result.status !== 'completed' || !result.summary.trim()) throw new Error('No result');
-  const receipt = digest(JSON.stringify([run, attempt, hash, session_id, digest(data)]));
-  if (fresh) await writeFile(seal, receipt, { flag: 'wx' });
-  else if (await readFile(seal, 'utf8') !== receipt) throw new Error('Receipt conflict');
-  emit({ type: 'result', session_id, result: { summary: result.summary, evidence: ['sha256:' + receipt] } });
+  if (result.version !== 2) throw new Error('Invalid result');
+  if (query && result.status === 'paused') return emit({ ...identity, status: 'incomplete' });
+  if (result.status !== 'completed' && !(query && result.status === 'failed')) throw new Error('No result');
+  if (result.status === 'completed' && !result.summary.trim()) throw new Error('Empty result');
+  const receipt = receiptFor(data);
+  if (fresh) await publish(seal('completed'), receipt);
+  else {
+    const saved = await read(seal(result.status));
+    if (saved === undefined) return emit({ ...identity, status: 'incomplete' });
+    if (saved !== receipt) throw new Error('Receipt conflict');
+  }
+  if (result.status === 'failed') {
+    if (result.error_code !== 'engine_error' && await read(join(directory, 'stopped')) !== session_id) {
+      throw new Error('Stop conflict');
+    }
+    return emit({ ...identity, status: 'failed', error_code: result.error_code, output_sha256: digest(data),
+      evidence: ['sha256:' + receipt] });
+  }
+  const output = { summary: result.summary, evidence: ['sha256:' + receipt] };
+  if (query) emit({ ...identity, status: 'completed', output_sha256: digest(data), result: output });
+  else emit({ type: 'result', session_id, result: output });
 }
 
 main(process.env).catch(error => {
+  if (process.argv[2] === '--get-result' && error.code === 'ENOENT') return emit({ status: 'unknown' });
   emit({ type: 'error', code: error.code === 'ENOENT' ? 'RESULT_INCOMPLETE' : 'AGENT_EXECUTION_REJECTED' });
   process.exitCode = 1;
 });

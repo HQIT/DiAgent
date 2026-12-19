@@ -1,7 +1,8 @@
 /** 回放两个独立 Task 进程使用同一个检查点。 */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, symlink, link } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, writeFile, symlink, link } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as socketServer } from 'node:net';
 import { join, resolve } from 'node:path';
@@ -77,15 +78,25 @@ test('managed DSH binds one prompt and a v2 receipt to the original attempt and 
     provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:' + server.address().port + '/v1',
     api_key: 'fixture',
   } } }, task: { task: 'placeholder', workspace, tool_selection: { tool_ids: [] } } }));
-  const run = async changes => {
-    const { stdout } = await exec(process.execPath, ['dist/task/managed.js'], { timeout: 50000, env: {
+  const env = {
       ...process.env, TASK_CONFIG: path, DIAGENT_TASK_PROTOCOL_DIR: control, DIOS_TOOL_SOCKET: '',
       DIOS_RUN_ID: 'run-1', DIOS_ATTEMPT_ID: 'attempt-1', DIOS_WORK_INPUT: '{"prompt":"hello"}',
-      DIAGENT_TASK_RESUME_SESSION: '', ...changes,
-    } });
-    return stdout.trim().split('\n').map(line => JSON.parse(line));
+      DIAGENT_TASK_RESUME_SESSION: '',
   };
-  const frames = await run();
+  const parse = stdout => stdout.trim().split('\n').map(line => JSON.parse(line));
+  const run = async (changes, ...args) => parse((await exec(process.execPath, ['dist/task/managed.js', ...args],
+    { timeout: 50000, env: { ...env, ...changes } })).stdout);
+  // Keep the original host alive after the result frame, as in a resident adapter.
+  const task = exec(process.execPath, ['--import', 'data:text/javascript,setInterval(()=>{},1000)', 'dist/task/managed.js'],
+    { timeout: 50000, env });
+  context.after(() => task.child.kill());
+  const frames = await Promise.race([task.then(() => assert.fail('host exited')), new Promise(resolve => {
+    let data = '';
+    task.child.stdout.on('data', chunk => {
+      data += chunk;
+      if (data.endsWith('\n') && data.includes('"type":"result"')) resolve(parse(data));
+    });
+  })]);
   assert.deepEqual(frames.map(f => f.type), ['session', 'result']);
   const [session, final] = frames;
   assert.ok(session.session_id);
@@ -101,8 +112,26 @@ test('managed DSH binds one prompt and a v2 receipt to the original attempt and 
   assert.match(JSON.stringify(requests[0].messages), /hello/);
   assert.deepEqual(requests[0].tools ?? [], []);
   const receipt = join(control, (await readdir(control))[0], 'result.json');
+  const query = changes => run({ DIAGENT_TASK_RESUME_SESSION: session.session_id, ...changes }, '--get-result');
+  const [snapshot] = await query();
+  assert.equal(task.child.exitCode, null);
+  assert.equal(snapshot.status, 'completed');
+  assert.equal(snapshot.attempt_id, 'attempt-1');
+  assert.deepEqual(snapshot.result, final.result);
+  assert.equal(snapshot.output_sha256, createHash('sha256').update(await readFile(receipt)).digest('hex'));
+  const seal = join(control, (await readdir(control))[0], 'completed.sha256');
+  await rename(seal, seal + '.pending');
+  const [pending] = await query();
+  assert.equal(pending.status, 'incomplete');
+  assert.equal(pending.session_id, session.session_id);
+  await rename(seal + '.pending', seal);
+  assert.deepEqual(await query(), [snapshot]);
+  await assert.rejects(query({ DIAGENT_TASK_RESUME_SESSION: 'wrong' }));
+  assert.equal((await query({ DIOS_ATTEMPT_ID: 'missing' }))[0].status, 'unknown');
+  assert.equal((await readdir(control)).length, 1);
   const saved = JSON.parse(await readFile(receipt, 'utf8'));
   await writeFile(receipt, JSON.stringify({ ...saved, summary: 'other result' }));
+  await assert.rejects(query(), e => !e.stdout.includes('other result'));
   await assert.rejects(run(), e => !e.stdout.includes('other result') && e.stdout.includes('"type":"error"'));
   assert.equal(requests.length, 1);
 });
@@ -128,12 +157,16 @@ async function managedStopFixture(context, setup) {
   await assert.rejects(run(), e => e.code === 1 && e.stdout === first.stdout);
   const dir = join(control, (await readdir(control))[0]);
   assert.ok(!(await readdir(dir)).includes('completed.sha256'));
-  return { dir, stdout: first.stdout };
+  const { session_id } = JSON.parse(await readFile(join(dir, 'binding.json')));
+  const query = async () => JSON.parse((await exec(process.execPath, ['dist/task/managed.js', '--get-result'], {
+    env: { ...env, DIAGENT_TASK_RESUME_SESSION: session_id },
+  })).stdout);
+  return { dir, stdout: first.stdout, query };
 }
 
 for (const cause of ['signal', 'timeout']) {
   test('managed cancel leaves unconfirmed ' + cause + ' stop pending on replay', async context => {
-    const { dir, stdout } = await managedStopFixture(context, `
+    const { dir, stdout, query } = await managedStopFixture(context, `
       const deadline = new AbortController();
       AbortSignal.timeout = () => deadline.signal;
       DeepSeekHarness.prototype.start = async () => {
@@ -146,11 +179,12 @@ for (const cause of ['signal', 'timeout']) {
     assert.match(stdout, /RESULT_INCOMPLETE/);
     const files = await readdir(dir);
     assert.ok(files.includes('stop_pending') && !files.includes('result.json'));
+    assert.equal((await query()).status, 'incomplete');
   });
 }
 
 test('managed cancel before Harness startup needs no child exit proof', async context => {
-  const { dir } = await managedStopFixture(context, `
+  const { dir, query } = await managedStopFixture(context, `
     import fs from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
     const mkdtemp = fs.mkdtemp;
@@ -162,6 +196,13 @@ test('managed cancel before Harness startup needs no child exit proof', async co
   `);
   assert.equal(JSON.parse(await readFile(join(dir, 'result.json'))).error_code, 'interrupted');
   assert.ok((await readdir(dir)).includes('stopped'));
+  const failure = await query();
+  assert.equal(failure.status, 'failed');
+  assert.equal(failure.error_code, 'interrupted');
+  assert.match(failure.output_sha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await query(), failure);
+  await writeFile(join(dir, 'stopped'), 'wrong-session');
+  await assert.rejects(query);
 });
 
 test('managed cancel stops DSH during SDK approval wait without repeating the tool request',
@@ -169,6 +210,7 @@ test('managed cancel stops DSH during SDK approval wait without repeating the to
     const { workspace, control } = await protocolFixture(context);
     const socket = join(workspace, 'sdk.sock');
     const calls = [];
+    const waiting = Promise.withResolvers();
     const channel = socketServer(client => client.once('data', data => {
       const { method, params } = JSON.parse(data);
       calls.push(method);
@@ -178,10 +220,7 @@ test('managed cancel stops DSH during SDK approval wait without repeating the to
         inputSchema: { type: 'object', properties: {}, additionalProperties: false } }] };
       if (method === 'request' || method === 'advance') value = { id: 'x', state: 'awaiting_approval', expired: false };
       client.end(JSON.stringify({ ok: !!value, value }) + '\n');
-      if (method === 'advance' && calls.indexOf(method) === calls.length - 1) {
-        task.child.kill('SIGTERM');
-        setTimeout(() => task.child.kill('SIGINT'), 100).unref();
-      }
+      if (method === 'advance') waiting.resolve();
     }));
     await new Promise(resolve => channel.listen(socket, resolve));
     context.after(() => channel.close());
@@ -203,6 +242,16 @@ test('managed cancel stops DSH during SDK approval wait without repeating the to
       DIOS_RUN_ID: 'run', DIOS_ATTEMPT_ID: 'attempt', DIOS_WORK_INPUT: '{"prompt":"hello"}',
       DIAGENT_TASK_RESUME_SESSION: '' };
     const task = exec(process.execPath, ['dist/task/managed.js'], { env, timeout: 30000, killSignal: 'SIGKILL' });
+    context.after(() => task.child.kill('SIGKILL'));
+    await Promise.race([waiting.promise, task]);
+    const binding = join(control, (await readdir(control))[0], 'binding.json');
+    const { session_id } = JSON.parse(await readFile(binding, 'utf8'));
+    const reply = await exec(process.execPath, ['dist/task/managed.js', '--get-result'], {
+      env: { ...env, DIAGENT_TASK_RESUME_SESSION: session_id },
+    });
+    assert.equal(JSON.parse(reply.stdout).status, 'incomplete');
+    task.child.kill('SIGTERM');
+    setTimeout(() => task.child.kill('SIGINT'), 100).unref();
     const interrupted = e => e.code === 1 && e.stdout.includes('AGENT_EXECUTION_REJECTED') && !e.stdout.includes('"type":"result"');
     await assert.rejects(task, interrupted);
     await assert.rejects(exec(process.execPath, ['dist/task/managed.js'], { env }), interrupted);
