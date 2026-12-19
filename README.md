@@ -20,6 +20,19 @@ DiOS Worker 通过 `node --disable-sigusr1 dist/task/managed.js` 执行一次任
 | 请求停止 | Worker 向受管入口发送 `SIGTERM` 或 `SIGINT`。同一 Attempt 只发起一次停止，等待会话绑定或工具审批时也能中断。私有目录的 `stop_pending` 记录原会话。停止未确认时返回 `RESULT_INCOMPLETE`，不写终态，重发不重新执行 |
 | 本地已停止 | Harness 尚未启动或 SDK 确认退出后，Task v2 记录 `failed/interrupted`（超时为 `failed/timeout`），标记改为 `stopped`。JSONL 沿用 `error`，不签发成功回执。DiOS 依据取消意图、执行环境退出证据和未决工具调用裁定最终状态 |
 
+#### 按 Attempt 查询结果
+
+受信调用方可执行 `node --disable-sigusr1 dist/task/managed.js --get-result`。传入原 `DIOS_RUN_ID`、`DIOS_ATTEMPT_ID`、逐字节一致的 `DIOS_WORK_INPUT`、原会话 `DIAGENT_TASK_RESUME_SESSION` 和私有协议目录。命令只读，输出一条 JSON，可在原进程存活时重复调用。绑定或回执冲突时以非零状态退出。
+
+| status | 判定依据 |
+|---|---|
+| `unknown` | 尚无对应绑定 |
+| `incomplete` | 绑定已确认，仍在等待输入、审批、停止确认或完整回执 |
+| `completed` | 成功回执有效，返回原摘要与证据 |
+| `failed` | 失败回执有效，返回错误码与证据。中断和超时还须匹配原会话的停止记录 |
+
+终态的 `output_sha256` 覆盖 Task v2 结果文件原始字节。旧成功回执可重读，缺少失败回执的旧任务保持 `incomplete`。DiOS 仍负责核验当前权限、退出证据及工具结算。此查询入口供后续 Worker 对接，按需执行路径保持原样。
+
 部署时使用派生镜像覆盖 `task-base` 的默认 ENTRYPOINT，确保停止信号可达 Node 进程。启用工具时须在镜像内为 `python3 -I` 安装公开的 `dios-sdk`（验证版本 0.1.23）。将 `DIAGENT_TASK_PROTOCOL_DIR` 指向工作区外私有、可写的持久目录，同一 Attempt 的所有投递须共享该目录，直至 DiOS 确认处置。丢失目录会丢失去重依据。强制终止可能来不及写本地标记，Worker 须独立核验退出。独立文件入口保持原样，当前不声明受管生产准入。
 
 ## 运行时协作
