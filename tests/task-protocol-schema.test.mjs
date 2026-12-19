@@ -153,6 +153,7 @@ test('DSH declaration pins the shipped versions and only the existing task forma
   assert.equal(resident.adapter.harness_version, pkg.dependencies['@deepseek-ai/dsh']);
   assert.equal(resident.adapter.transport, 'jsonl-v1');
   assert.ok(resident.capabilities.includes('resident-jsonl-v1'));
+  assert.ok(resident.capabilities.includes('resident-tools-v1'));
   const { adapter, capabilities } = declaration;
   assert.equal(adapter.version, pkg.version);
   assert.equal(adapter.harness_version, pkg.dependencies['@deepseek-ai/dsh']);

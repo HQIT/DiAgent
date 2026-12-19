@@ -75,7 +75,7 @@ async function main(env: NodeJS.ProcessEnv, op: string | undefined, emit: (frame
         || config.onStepLimit === 'pause' || config.mcpToolNames.length) throw new Error('Unsupported profile');
     if (resident) {
       shutdown?.throwIfAborted();
-      if (config.managedModelSocket || config.managedModelRefresh || env.DIOS_TOOL_SOCKET
+      if (config.managedModelSocket || config.managedModelRefresh
           || config.hostTools?.length || config.skillNames?.length || config.maxToolRounds !== undefined) {
         throw new Error('Unsupported resident profile');
       }
@@ -89,7 +89,8 @@ async function main(env: NodeJS.ProcessEnv, op: string | undefined, emit: (frame
     session_id = protocol.traceSessionId;
     if (env.DIOS_TOOL_SOCKET) {
       if (!isAbsolute(env.DIOS_TOOL_SOCKET)) throw new Error('Invalid Worker channel');
-      config.workerMcp = { socket: env.DIOS_TOOL_SOCKET, session: session_id };
+      // MCP uses this ID for request keys only. The Worker binds authority to each new session below.
+      config.workerMcp = { socket: env.DIOS_TOOL_SOCKET, session: resident?.sessionId ?? session_id };
     }
     await mkdir(scratch, { mode: 0o700 });
     // Broker exit and external credential teardown are not attested by the adapter.
