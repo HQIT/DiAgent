@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createServer as socketServer } from 'node:net';
+import { once } from 'node:events';
+import { createConnection, createServer as socketServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,7 +14,29 @@ test('resident keeps the DSH child and context only after a matching release', {
 test('resident tools require a fresh Worker session and a disconnected channel for release',
   {timeout:30000, skip:process.env.DIAGENT_TEST_DIOS_SDK !== '1'}, t => turns(t, true));
 
-async function turns(t, tools) {
+test('resident tools with a per-turn model socket',
+  {timeout:30000, skip:process.env.DIAGENT_TEST_DIOS_SDK !== '1'}, t => turns(t, true, true));
+
+test('resident tools close an unfinished model stream before port reuse', {timeout:5000}, async t => {
+  const { openWorkerModelRelay } = await import('../dist/task/model-bridge.js');
+  const dir = await mkdtemp(join(tmpdir(),'relay-'));
+  const path = join(dir,'model.sock');
+  const model = socketServer();
+  t.after(async () => { model.close(); await rm(dir,{recursive:true,force:true}); });
+  model.listen(path);
+  await once(model,'listening');
+  const connected = once(model,'connection');
+  const relay = await openWorkerModelRelay(path);
+  const client = createConnection(relay.port,'127.0.0.1');
+  const [upstream] = await connected;
+  const closed = Promise.all([once(client,'close'),once(upstream,'close')]);
+  await relay[Symbol.asyncDispose]();
+  await using next = await openWorkerModelRelay(path,relay.port);
+  assert.equal(next.port,relay.port);
+  await closed;
+});
+
+async function turns(t, tools, relay = false) {
   const dir = await mkdtemp(join(tmpdir(), 'resident-'));
   const requests = [];
   const server = createServer(async (req, res) => {
@@ -31,12 +54,15 @@ async function turns(t, tools) {
         {role:'assistant',content:'ready'}, finish_reason: invoke ? 'tool_calls' : 'stop' }],
     }) + '\n\ndata: [DONE]\n\n');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const modelSocket = join(dir,'model.sock');
+  const listenModel = () => new Promise(resolve => server.listen(modelSocket,resolve));
+  if (relay) await listenModel();
+  else await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const path = join(dir, 'task.json');
   await writeFile(path, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
-    provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:' + server.address().port + '/v1',
-    api_key: 'fixture',
+    provider: 'openai', model: 'fixture', base_url: relay ? 'http://127.0.0.1/v1' : 'http://127.0.0.1:' + server.address().port + '/v1',
+    api_key: relay ? undefined : 'fixture',
   } } }, task: { task: 'placeholder', workspace: dir, recursion_limit: tools ? 4 : 1, tool_selection: {tool_ids: []} } }));
   const env = { ...process.env, TASK_CONFIG:path, DIAGENT_TASK_PROTOCOL_DIR:join(dir, 'private') };
   const ready = [], calls = [];
@@ -56,6 +82,7 @@ async function turns(t, tools) {
   const listen = () => new Promise(resolve => channel.listen(env.DIOS_TOOL_SOCKET,resolve));
   const disconnect = () => new Promise(resolve => channel.close(resolve));
   if (tools) {
+    if (relay) env.DIOS_MODEL_SOCKET = modelSocket;
     env.DIOS_TOOL_SOCKET = join(dir,'channel.sock');
     await listen();
     t.after(() => channel.listening && channel.close());
@@ -98,8 +125,13 @@ async function turns(t, tools) {
     assert.equal((await call(release)).ok,false);
     await disconnect();
   }
+  if (relay) {
+    assert.equal((await call(release)).ok,false);
+    await new Promise(resolve => server.close(resolve));
+  }
   assert.equal((await call(release)).status,'released');
   if (tools) {
+    if (relay) await listenModel();
     await listen();
     assert.equal((await call(release)).status,'released');
   }

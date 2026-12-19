@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { mkdir, readFile, rename, rmdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { openWorkerModelRelay } from './model-bridge.js';
 import { residentEntry } from './resident.js';
 import { runDshTask, type ResidentDsh } from '../dsh/task-runtime.js';
 import { loadTaskConfig } from './config.js';
@@ -83,6 +84,9 @@ async function main(env: NodeJS.ProcessEnv, op: string | undefined, emit: (frame
       if (resident.profile && resident.profile !== profile) throw new Error('Profile changed');
       resident.profile = profile;
     }
+    if (env.DIOS_MODEL_SOCKET && (!env.DIOS_TOOL_SOCKET || !isAbsolute(env.DIOS_MODEL_SOCKET)
+        || config.managedModelSocket || config.managedModelRefresh || config.model.apiKey !== 'not-needed'
+        || config.model.baseURL !== 'http://127.0.0.1/v1')) throw new Error('Invalid Worker model profile');
     config.prompt = input.prompt;
     const protocol = await TaskResultProtocol.open(local, config);
     if (!protocol) throw new Error('Missing task protocol');
@@ -110,9 +114,17 @@ async function main(env: NodeJS.ProcessEnv, op: string | undefined, emit: (frame
     try {
       if (config.workerMcp) await waitForWorker(config.workerMcp.socket, session_id, signal);
       signal.throwIfAborted();
-      reply = await runDshTask(config, protocol.runDirectory, signal,
-        () => {}, undefined, event => protocol.observe(event),
-        { resident, scratch: resident ? root : scratch, sessionId: session_id, onHarnessActive: value => { active = value; } });
+      {
+        await using relay = env.DIOS_MODEL_SOCKET
+          ? await openWorkerModelRelay(env.DIOS_MODEL_SOCKET, resident?.modelPort) : undefined;
+        if (relay) {
+          if (resident) resident.modelPort = relay.port;
+          config.model.baseURL = 'http://127.0.0.1:' + relay.port + '/v1';
+        }
+        reply = await runDshTask(config, protocol.runDirectory, signal,
+          () => {}, undefined, event => protocol.observe(event),
+          { resident, scratch: resident ? root : scratch, sessionId: session_id, onHarnessActive: value => { active = value; } });
+      }
       signal.throwIfAborted();
       if (!reply.trim()) throw new Error('Empty result');
     } catch (error) {

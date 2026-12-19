@@ -23,6 +23,7 @@ export interface PersistentDshTurn {
 
 // One private SDK session per authorized context. Attempt receipts stay independent.
 export class ResidentDsh {
+  modelPort?: number;
   readonly sessionId = randomUUID();
   harness?: DeepSeekHarness;
   home?: string;
