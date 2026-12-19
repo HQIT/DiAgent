@@ -6,6 +6,10 @@
 
 ## 统一运行契约 0.2
 
+- [x] P0-05 [DSH 受管取消](../README.md#dsh-受管执行入口)。复用 SDK 关闭与 Task v2 结果。代码和设计评审发现的启动前误占用、超时关闭失败误记终态已修复。Linux 下 7 项[定向测试](../tests/task-result-protocol.test.mjs)通过，含真实 DSH 与 SDK 0.1.23 等待模拟审批时重复取消、停止失败及重放。实际 Worker 与 E2AG 的最终裁决留待 P0-06 联验。
+
+  构建后在 Linux 执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed (DSH|cancel)" tests/task-result-protocol.test.mjs`。
+
 - [x] P0-04 [DSH 受管执行入口](../README.md#dsh-受管执行入口)。[定向测试](../tests/task-result-protocol.test.mjs)覆盖 Attempt 去重、会话和输入冲突、回执替换、工具范围及延迟绑定。独立代码和设计评审后补齐 SDK 就绪检查、审批等待超时和完成摘要。Linux 下真实 DSH 与 SDK 0.1.23 对模拟模型和 Worker 通道完成一次授权范围内的工具调用。实际 Worker 与 E2AG 联验待取消确认补齐后进行。
 
   定向测试使用 `npm run build` 后执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed DSH" tests/task-result-protocol.test.mjs`。SDK 用例需要 Linux、可用的 Unix socket 和已安装 SDK 的 Python。

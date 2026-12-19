@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, symlink, link } from 
 import { createServer } from 'node:http';
 import { createServer as socketServer } from 'node:net';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { TaskResultProtocol, writeFailureResult } from '../dist/task/result-protocol.js';
@@ -105,6 +106,112 @@ test('managed DSH binds one prompt and a v2 receipt to the original attempt and 
   await assert.rejects(run(), e => !e.stdout.includes('other result') && e.stdout.includes('"type":"error"'));
   assert.equal(requests.length, 1);
 });
+
+async function managedStopFixture(context, setup) {
+  const { workspace, control } = await protocolFixture(context);
+  const path = join(workspace, 'task.json');
+  await writeFile(path, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:1/v1', api_key: 'fixture',
+  } } }, task: { task: 'placeholder', workspace, tool_selection: { tool_ids: [] } } }));
+  const preload = join(workspace, 'stop.mjs');
+  await writeFile(preload, `
+    import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
+    ${setup}
+  `);
+  const env = { ...process.env, TASK_CONFIG: path, DIAGENT_TASK_PROTOCOL_DIR: control, DIOS_TOOL_SOCKET: '',
+    DIOS_RUN_ID: 'run', DIOS_ATTEMPT_ID: 'attempt', DIOS_WORK_INPUT: '{"prompt":"hello"}',
+    DIAGENT_TASK_RESUME_SESSION: '' };
+  const run = (...args) => exec(process.execPath, [...args, 'dist/task/managed.js'], { env, timeout: 15000 });
+  const first = await run('--import', pathToFileURL(preload).href).catch(e => e);
+  assert.equal(first.code, 1);
+  assert.ok(!first.stdout.includes('"type":"result"'));
+  await assert.rejects(run(), e => e.code === 1 && e.stdout === first.stdout);
+  const dir = join(control, (await readdir(control))[0]);
+  assert.ok(!(await readdir(dir)).includes('completed.sha256'));
+  return { dir, stdout: first.stdout };
+}
+
+for (const cause of ['signal', 'timeout']) {
+  test('managed cancel leaves unconfirmed ' + cause + ' stop pending on replay', async context => {
+    const { dir, stdout } = await managedStopFixture(context, `
+      const deadline = new AbortController();
+      AbortSignal.timeout = () => deadline.signal;
+      DeepSeekHarness.prototype.start = async () => {
+        if ('${cause}' === 'timeout') deadline.abort(new DOMException('timeout', 'TimeoutError'));
+        else { process.emit('SIGTERM'); process.emit('SIGINT'); }
+        throw new Error('startup interrupted');
+      };
+      DeepSeekHarness.prototype.close = async () => { throw new Error('unconfirmed'); };
+    `);
+    assert.match(stdout, /RESULT_INCOMPLETE/);
+    const files = await readdir(dir);
+    assert.ok(files.includes('stop_pending') && !files.includes('result.json'));
+  });
+}
+
+test('managed cancel before Harness startup needs no child exit proof', async context => {
+  const { dir } = await managedStopFixture(context, `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const mkdtemp = fs.mkdtemp;
+    fs.mkdtemp = async (...args) => {
+      if (args[0].includes('diagent-dsh-')) process.emit('SIGTERM');
+      return mkdtemp(...args);
+    };
+    syncBuiltinESMExports();
+  `);
+  assert.equal(JSON.parse(await readFile(join(dir, 'result.json'))).error_code, 'interrupted');
+  assert.ok((await readdir(dir)).includes('stopped'));
+});
+
+test('managed cancel stops DSH during SDK approval wait without repeating the tool request',
+  { skip: process.env.DIAGENT_TEST_DIOS_SDK !== '1' }, async context => {
+    const { workspace, control } = await protocolFixture(context);
+    const socket = join(workspace, 'sdk.sock');
+    const calls = [];
+    const channel = socketServer(client => client.once('data', data => {
+      const { method, params } = JSON.parse(data);
+      calls.push(method);
+      let value;
+      if (method === 'ready') value = params;
+      if (method === 'describe') value = { tools: [{ name: 'lookup', description: 'read',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false } }] };
+      if (method === 'request' || method === 'advance') value = { id: 'x', state: 'awaiting_approval', expired: false };
+      client.end(JSON.stringify({ ok: !!value, value }) + '\n');
+      if (method === 'advance' && calls.indexOf(method) === calls.length - 1) {
+        task.child.kill('SIGTERM');
+        setTimeout(() => task.child.kill('SIGINT'), 100).unref();
+      }
+    }));
+    await new Promise(resolve => channel.listen(socket, resolve));
+    context.after(() => channel.close());
+    const server = createServer((req, res) => {
+      req.resume();
+      const tool = { index: 0, type: 'function', id: 'call-1', function: { name: 'mcp__dios__lookup', arguments: '{}' } };
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: ' + JSON.stringify({ id: 'reply', object: 'chat.completion.chunk', created: 1,
+        model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [tool] }, finish_reason: 'tool_calls' }],
+      }) + '\n\ndata: [DONE]\n\n');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    context.after(() => { server.closeAllConnections(); server.close(); });
+    const path = join(workspace, 'task.json');
+    await writeFile(path, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
+      provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:' + server.address().port + '/v1', api_key: 'fixture',
+    } } }, task: { task: 'placeholder', workspace, tool_selection: { tool_ids: [] } } }));
+    const env = { ...process.env, TASK_CONFIG: path, DIAGENT_TASK_PROTOCOL_DIR: control, DIOS_TOOL_SOCKET: socket,
+      DIOS_RUN_ID: 'run', DIOS_ATTEMPT_ID: 'attempt', DIOS_WORK_INPUT: '{"prompt":"hello"}',
+      DIAGENT_TASK_RESUME_SESSION: '' };
+    const task = exec(process.execPath, ['dist/task/managed.js'], { env, timeout: 30000, killSignal: 'SIGKILL' });
+    const interrupted = e => e.code === 1 && e.stdout.includes('AGENT_EXECUTION_REJECTED') && !e.stdout.includes('"type":"result"');
+    await assert.rejects(task, interrupted);
+    await assert.rejects(exec(process.execPath, ['dist/task/managed.js'], { env }), interrupted);
+    assert.equal(calls.filter(method => method === 'request').length, 1);
+    const dir = join(control, (await readdir(control))[0]);
+    assert.equal(await readFile(join(dir, 'stopped'), 'utf8'), JSON.parse(await readFile(join(dir, 'binding.json'))).session_id);
+    assert.equal(JSON.parse(await readFile(join(dir, 'result.json'))).error_code, 'interrupted');
+    assert.ok(!(await readdir(dir)).includes('completed.sha256'));
+  });
 
 test('managed DSH waits for the SDK session and refuses a conflicting owner before discovery',
   { skip: process.env.DIAGENT_TEST_DIOS_SDK !== '1' }, async context => {

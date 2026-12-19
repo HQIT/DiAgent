@@ -40,7 +40,8 @@ export async function runDshTask(
   log: (message: string) => void,
   checkpoint?: PersistentDshTurn,
   onTaskEvent?: (event: SessionEvent) => Promise<void>,
-  trace: { traceStreamTokens?: boolean; onTraceEvent?: (info: TraceEventInfo) => Promise<void>; sessionId?: string } = {},
+  trace: { traceStreamTokens?: boolean; onTraceEvent?: (info: TraceEventInfo) => Promise<void>;
+    sessionId?: string; onHarnessActive?: (active: boolean) => void } = {},
 ): Promise<string> {
   const managedModel = config.managedModelSocket || config.managedModelRefresh;
   await using bridge = managedModel ? await openTaskModelBridge(config.model, {
@@ -70,9 +71,10 @@ export async function runDshTurn(
   writeProfile: (home: string) => Promise<string>,
   signal: AbortSignal,
   log: (message: string) => void,
-  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, onTaskEvent, onTraceEvent, sessionId: requestedSessionId }: {
+  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, onTaskEvent, onTraceEvent, sessionId: requestedSessionId, onHarnessActive }: {
     traceStreamTokens?: boolean;
     sessionId?: string;
+    onHarnessActive?: (active: boolean) => void;
     onTraceEvent?: (info: TraceEventInfo) => Promise<void>;
     toolEnv?: Pick<NodeJS.ProcessEnv, 'DIOS_API' | 'DIAGENT_EVENT_ACCESS_TOKEN' | 'GIT_PLATFORM_TOKEN'>;
     permissionMode?: 'workspace-write' | 'read-only';
@@ -117,6 +119,7 @@ export async function runDshTurn(
     };
     signal.addEventListener('abort', stop, { once: true });
     try {
+      onHarnessActive?.(true);
       await harness.start();
       signal.throwIfAborted();
       const sessionId = checkpoint?.sessionId ?? requestedSessionId ?? randomUUID();
@@ -175,6 +178,11 @@ export async function runDshTurn(
       }
     } finally {
       signal.removeEventListener('abort', stop);
+      if (onHarnessActive) {
+        // Abort, confirmation and async disposal share the SDK's memoized close.
+        await harness.close();
+        onHarnessActive(false);
+      }
     }
   } finally {
     if (!checkpoint) await rm(home, { recursive: true, force: true });

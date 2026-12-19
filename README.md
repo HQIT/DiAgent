@@ -17,8 +17,10 @@ DiOS Worker 通过 `node --disable-sigusr1 dist/task/managed.js` 执行一次任
 | 首次执行 | 独占创建 Attempt 目录，保存 Run、Attempt、原始输入摘要和 DSH 会话。先输出 `session`，完成后将 Task v2 的摘要和绑定回执摘要映射到 JSONL `result` |
 | 同一 Attempt 重发 | 只回放已核对的原会话和结果。运行中或缺少完成凭据时不再发提示。输入、Run、指定的 `DIAGENT_TASK_RESUME_SESSION` 或回执不符时拒绝 |
 | 工具调用 | 无通道时工具集为空。有 `DIOS_TOOL_SOCKET` 时等待 SDK 确认会话，仅通过 `dios_sdk.mcp` 发现和调用 Worker 授予的工具。授权、审批和结果验收由 DiOS 负责 |
+| 请求停止 | Worker 向受管入口发送 `SIGTERM` 或 `SIGINT`。同一 Attempt 只发起一次停止，等待会话绑定或工具审批时也能中断。私有目录的 `stop_pending` 记录原会话。停止未确认时返回 `RESULT_INCOMPLETE`，不写终态，重发不重新执行 |
+| 本地已停止 | Harness 尚未启动或 SDK 确认退出后，Task v2 记录 `failed/interrupted`（超时为 `failed/timeout`），标记改为 `stopped`。JSONL 沿用 `error`，不签发成功回执。DiOS 依据取消意图、执行环境退出证据和未决工具调用裁定最终状态 |
 
-部署时使用派生镜像覆盖 `task-base` 的默认 ENTRYPOINT。启用工具时须在镜像内为 `python3 -I` 安装公开的 `dios-sdk`（验证版本 0.1.23）。将 `DIAGENT_TASK_PROTOCOL_DIR` 指向工作区外私有、可写的持久目录，同一 Attempt 的所有投递须共享该目录，直至 DiOS 确认处置。丢失目录会丢失去重依据。独立文件入口保持原样。取消确认归 P0-05，当前不声明受管生产准入。
+部署时使用派生镜像覆盖 `task-base` 的默认 ENTRYPOINT，确保停止信号可达 Node 进程。启用工具时须在镜像内为 `python3 -I` 安装公开的 `dios-sdk`（验证版本 0.1.23）。将 `DIAGENT_TASK_PROTOCOL_DIR` 指向工作区外私有、可写的持久目录，同一 Attempt 的所有投递须共享该目录，直至 DiOS 确认处置。丢失目录会丢失去重依据。强制终止可能来不及写本地标记，Worker 须独立核验退出。独立文件入口保持原样，当前不声明受管生产准入。
 
 ## 运行时协作
 
