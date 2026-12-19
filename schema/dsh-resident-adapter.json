@@ -8,5 +8,5 @@
     "transport": "jsonl-v1",
     "max_input_bytes": 16384
   },
-  "capabilities": ["task-result-v2", "tool-interception", "isolated-context", "confirmed-cancellation", "resident-jsonl-v1", "resident-tools-v1"]
+  "capabilities": ["task-result-v2", "tool-interception", "isolated-context", "confirmed-cancellation", "resident-jsonl-v1", "resident-tools-v1", "model-socket-v1"]
 }

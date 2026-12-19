@@ -26,9 +26,11 @@ DiOS Worker 通过 `node --disable-sigusr1 dist/task/managed.js` 执行一次任
 
 同一实例串行处理任务。DiOS 每次核验 E2AG 权限并传入工作范围绑定。DiAgent 复核原所有者、范围和配置，复用 DSH 子进程及内部会话。每次 Attempt 单独签发会话标识和结果回执。成功释放后清理本次工作目录，保留范围内的对话。失败时可取回已封存结果，禁止继续派发。范围变化时由 Worker 销毁原实例，确认退出后重新启动。销毁后不恢复对话。
 
+可选 `model-socket-v1` 要求 Worker 工具通道和无外网容器。模型名与 Worker 配置一致，`base_url` 固定为 `http://127.0.0.1/v1`，省略 `api_key`。每轮会话确认后才打开回环转发，结果返回前关闭所有连接。Worker 按请求校验授权和解析凭据，DSH 只保留本地端口。首次释放前须同时移除 `DIOS_MODEL_SOCKET` 和工具套接字。
+
 常驻入口使用固定模型配置，原生工具列表保持为空。按需启用 `resident-tools-v1` 时，唯一工具入口为 Worker 只读挂载的 `DIOS_TOOL_SOCKET`。DSH 复用 `dios_sdk.mcp`，每次发送提示前使用本次 Attempt 的会话标识等待 Worker 确认。工具目录或工作范围变化时更换实例。
 
-Worker 按次审批和解析工具凭据，随后关闭连接、移除监听。首次释放时套接字仍存在则拒绝复用。重复查询已确认的释放结果不影响下一次监听。技能、子智能体、模型代理和模型凭据刷新仍走按需路径。[常驻工具用例](tests/managed-resident.test.mjs)需在已安装 DiOS SDK 的 Linux 环境设置 `DIAGENT_TEST_DIOS_SDK=1`。
+Worker 按次审批和解析工具凭据，随后关闭连接、移除监听。首次释放时套接字仍存在则拒绝复用。重复查询已确认的释放结果不影响下一次监听。技能、子智能体和旧版凭据刷新代理仍走按需路径。[常驻工具用例](tests/managed-resident.test.mjs)需在已安装 DiOS SDK 的 Linux 环境设置 `DIAGENT_TEST_DIOS_SDK=1`。
 
 #### 按 Attempt 查询结果
 

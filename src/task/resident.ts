@@ -69,8 +69,11 @@ export async function residentEntry(op: string, execute: Execute) {
     try {
       // Check first release only. A retry after release must not touch the next listener.
       if (release && before === 'done' && env.DIOS_TOOL_SOCKET) {
-        const detached = await lstat(env.DIOS_TOOL_SOCKET).then(() => false, error => error.code === 'ENOENT');
-        if (!detached || state !== 'releasing') return denied;
+        for (const path of [env.DIOS_TOOL_SOCKET, env.DIOS_MODEL_SOCKET]) {
+          if (!path) continue;
+          const detached = await lstat(path).then(() => false, error => error.code === 'ENOENT');
+          if (!detached || state !== 'releasing') return denied;
+        }
       }
       await execute({...env, DIAGENT_TASK_RESUME_SESSION:cmd.session_id, DIAGENT_TASK_RECEIPT:cmd.receipt},
         release ? '--release' : '--get-result', frame => {value=frame;}, resident);

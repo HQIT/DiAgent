@@ -43,12 +43,35 @@ function socketRelay(socketPath: string, sockets: Set<Socket>) {
     sockets.add(client);
     client.once('close', () => sockets.delete(client));
     const upstream = createConnection(socketPath);
+    sockets.add(upstream);
+    upstream.once('close', () => sockets.delete(upstream));
     client.on('error', () => upstream.destroy());
     upstream.on('error', () => client.destroy());
     client.on('close', () => upstream.destroy());
     upstream.on('close', () => client.destroy());
     client.pipe(upstream).pipe(client);
   });
+}
+
+// A resident child retains its URL. Rebind the port only for an authorized turn.
+export async function openWorkerModelRelay(path: string, port = 0) {
+  const sockets = new Set<Socket>();
+  const relay = socketRelay(path, sockets);
+  relay.listen(port, '127.0.0.1');
+  await once(relay, 'listening');
+  const address = relay.address();
+  if (!address || typeof address === 'string') throw new Error('Missing relay address');
+  return {
+    port: address.port,
+    async [Symbol.asyncDispose]() {
+      const closed = once(relay, 'close');
+      relay.close();
+      await Promise.all([closed, ...Array.from(sockets, socket => new Promise<void>(resolve => {
+        socket.once('close', () => resolve());
+        socket.destroy();
+      }))]);
+    },
+  };
 }
 
 /**
