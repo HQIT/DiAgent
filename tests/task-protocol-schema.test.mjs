@@ -142,3 +142,49 @@ test('task events carry their type-specific fields', async () => {
   }
   assert.equal(validate({ version: 1, seq: 6, at: 6, type: 'tool_started' }), false);
 });
+
+test('DSH declaration pins the shipped versions and only the existing task formats', async () => {
+  const validate = ajv.compile(await schema('adapter.schema.json'));
+  const pkg = await schema('../package.json');
+  const declaration = await schema('dsh-adapter.json');
+  assert.ok(validate(declaration), ajv.errorsText(validate.errors));
+  const { adapter, capabilities } = declaration;
+  assert.equal(adapter.version, pkg.version);
+  assert.equal(adapter.harness_version, pkg.dependencies['@deepseek-ai/dsh']);
+  assert.equal(adapter.transport, 'task-files');
+  assert.deepEqual(capabilities, ['task-events-v1', 'task-result-v2']);
+  for (const key of Object.keys(adapter)) {
+    const missing = structuredClone(declaration);
+    delete missing.adapter[key];
+    assert.equal(validate(missing), false, key);
+  }
+  assert.equal(validate({ adapter, capabilities: ['unknown'] }), false);
+  assert.equal(validate({ adapter, capabilities: [...capabilities, capabilities[0]] }), false);
+  assert.equal(validate({ ...declaration, adapter: { ...adapter, contract_version: '0.3' } }), false);
+});
+
+test('turn end, paused segment and completed task have distinct evidence', async () => {
+  const { input, turn, paused, completed } = await schema('dsh-task.example.json');
+  const compile = async name => new Ajv({ strict: false }).compile(await schema(name + '.schema.json'));
+  const config = await compile('task-config');
+  const event = await compile('task-events');
+  const result = await compile('task-result');
+  assert.ok(config(input), ajv.errorsText(config.errors));
+  assert.ok(input.models.models[input.models.default_model]);
+  assert.equal(input.task.on_step_limit, 'pause');
+  assert.deepEqual(input.task.tool_selection.tool_ids, []);
+  assert.equal(paused.result.steps, input.task.recursion_limit);
+  assert.equal(turn.type, 'turn/end');
+  assert.equal(result(turn), false);
+  for (const [status, sample] of Object.entries({ paused, completed })) {
+    assert.equal(sample.events.filter(e => e.type === 'step_started').length, sample.result.steps);
+    assert.deepEqual(sample.events.map(e => e.seq), [1, 2, 3]);
+    for (const line of sample.events) assert.ok(event(line), ajv.errorsText(event.errors));
+    assert.equal(sample.events.at(-1).type, 'finished');
+    assert.equal(sample.events.at(-1).status, status);
+    assert.ok(result(sample.result), ajv.errorsText(result.errors));
+    assert.equal(sample.result.status, status);
+  }
+  assert.ok(paused.result.checkpoint_ref);
+  assert.ok(completed.result.summary);
+});
