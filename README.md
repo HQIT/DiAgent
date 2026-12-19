@@ -8,6 +8,18 @@ DiAgent 为 DiOS 适配不同的 Agent 和 Harness。默认实现基于 TypeScri
 
 [输入与事件样例](schema/dsh-task.example.json)中的 `turn/end` 只表示一轮结束。`paused` 保留检查点，等待继续。`completed` 提供本次任务结果，仍须 DiOS 核验。样例使用占位模型，两个结果代表不同执行情况。当前文件入口未声明 Worker JSONL、实例保温或运行中接续。
 
+### DSH 受管执行入口
+
+DiOS Worker 通过 `node --disable-sigusr1 dist/task/managed.js` 执行一次任务。入口读取 Worker 提供的 `DIOS_RUN_ID`、`DIOS_ATTEMPT_ID` 和 `DIOS_WORK_INPUT`。输入仅接受 `{"prompt":"核对资料"}` 形式，UTF-8 上限 16 KiB。部署方提供 `TASK_CONFIG`，使用已有模型、工作区和系统提示词配置，显式设置 `task.tool_selection.tool_ids` 为 `[]`。执行提示取自 Worker。
+
+| 情况 | 入口行为 |
+|---|---|
+| 首次执行 | 独占创建 Attempt 目录，保存 Run、Attempt、原始输入摘要和 DSH 会话。先输出 `session`，完成后将 Task v2 的摘要和绑定回执摘要映射到 JSONL `result` |
+| 同一 Attempt 重发 | 只回放已核对的原会话和结果。运行中或缺少完成凭据时不再发提示。输入、Run、指定的 `DIAGENT_TASK_RESUME_SESSION` 或回执不符时拒绝 |
+| 工具调用 | 无通道时工具集为空。有 `DIOS_TOOL_SOCKET` 时等待 SDK 确认会话，仅通过 `dios_sdk.mcp` 发现和调用 Worker 授予的工具。授权、审批和结果验收由 DiOS 负责 |
+
+部署时使用派生镜像覆盖 `task-base` 的默认 ENTRYPOINT。启用工具时须在镜像内为 `python3 -I` 安装公开的 `dios-sdk`（验证版本 0.1.23）。将 `DIAGENT_TASK_PROTOCOL_DIR` 指向工作区外私有、可写的持久目录，同一 Attempt 的所有投递须共享该目录，直至 DiOS 确认处置。丢失目录会丢失去重依据。独立文件入口保持原样。取消确认归 P0-05，当前不声明受管生产准入。
+
 ## 运行时协作
 
 运行时及适配器 PR 以 `integration/agent-runtime` 为目标。默认分支仍为 `master`。已有功能分支可继续使用，提交 PR 时选择新目标。

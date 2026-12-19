@@ -54,6 +54,8 @@ export interface TaskConfig {
   appendOutputDirHint?: boolean;
   subagents: TaskSubagent[];
   mcpToolNames: string[];
+  /** Only the managed launcher supplies the Worker channel. */
+  workerMcp?: { socket: string; session: string };
   mcpConfigPath?: string;
   isDiosEventPublishingEnabled: boolean;
   /** 宿主受管模型通道；socket 与 refresh 均未设置时直接使用 model.baseURL。 */

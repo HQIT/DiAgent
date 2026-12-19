@@ -257,7 +257,12 @@ export async function writeTaskProfile(config: TaskConfig, home: string, runDire
       return role.skillNames.map(name => join(roleSkillsDir, name));
     }),
   ];
-  const mcpPlugins = await mcpRows(config.mcpConfigPath);
+  const mcpPlugins = config.workerMcp ? [{
+    id: 'diagent-mcp-dios', name: '@deepseek-ai/dsh-mcp-client',
+    config: { serverName: 'dios', transport: 'stdio', command: 'python3',
+      args: ['-I', '-m', 'dios_sdk.mcp', '--socket', config.workerMcp.socket, '--instance', config.workerMcp.session],
+      toolCallTimeoutMs: 610_000, reconnect: { enabled: false }, failOnStartupError: true },
+  }] : await mcpRows(config.mcpConfigPath);
   if (config.toolIds?.includes('mcp') && mcpPlugins.length === 0) {
     throw new TaskConfigError('task.tool_selection mcp requires at least one configured MCP server');
   }
