@@ -1,5 +1,5 @@
 /** Private, serial Worker control. No TCP listener or independent task admission. */
-import { mkdir } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { ResidentDsh } from '../dsh/task-runtime.js';
@@ -67,6 +67,11 @@ export async function residentEntry(op: string, execute: Execute) {
     if (release) state = 'releasing';
     let value: {status?:string} = {};
     try {
+      // Check first release only. A retry after release must not touch the next listener.
+      if (release && before === 'done' && env.DIOS_TOOL_SOCKET) {
+        const detached = await lstat(env.DIOS_TOOL_SOCKET).then(() => false, error => error.code === 'ENOENT');
+        if (!detached || state !== 'releasing') return denied;
+      }
       await execute({...env, DIAGENT_TASK_RESUME_SESSION:cmd.session_id, DIAGENT_TASK_RECEIPT:cmd.receipt},
         release ? '--release' : '--get-result', frame => {value=frame;}, resident);
       if (release && state === 'releasing') state = value.status === 'released' ? 'idle' : 'failed';

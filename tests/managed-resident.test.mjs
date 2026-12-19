@@ -2,23 +2,33 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as socketServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
 
-test('resident keeps the DSH child and context only after a matching release', {timeout:30000}, async t => {
+test('resident keeps the DSH child and context only after a matching release', {timeout:30000}, t => turns(t, false));
+test('resident tools require a fresh Worker session and a disconnected channel for release',
+  {timeout:30000, skip:process.env.DIAGENT_TEST_DIOS_SDK !== '1'}, t => turns(t, true));
+
+async function turns(t, tools) {
   const dir = await mkdtemp(join(tmpdir(), 'resident-'));
   const requests = [];
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
     requests.push(body);
-    if (requests.length === 3) { res.writeHead(400); res.end('rejected'); return; }
+    const turn = requests.length;
+    const invoke = tools && turn % 2 === 1;
+    const tool = {index:0,type:'function',id:'call-'+turn,
+      function:{name:'mcp__dios__lookup',arguments:JSON.stringify({turn})}};
+    if (!tools && requests.length === 3) { res.writeHead(400); res.end('rejected'); return; }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.end('data: ' + JSON.stringify({ id: 'reply', object: 'chat.completion.chunk', created: 1,
-      model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', content: 'ready' }, finish_reason: 'stop' }],
+      model: 'fixture', choices: [{ index: 0, delta: invoke ? {role:'assistant',tool_calls:[tool]} :
+        {role:'assistant',content:'ready'}, finish_reason: invoke ? 'tool_calls' : 'stop' }],
     }) + '\n\ndata: [DONE]\n\n');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -27,8 +37,29 @@ test('resident keeps the DSH child and context only after a matching release', {
   await writeFile(path, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
     provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:' + server.address().port + '/v1',
     api_key: 'fixture',
-  } } }, task: { task: 'placeholder', workspace: dir, recursion_limit: 1, tool_selection: {tool_ids: []} } }));
+  } } }, task: { task: 'placeholder', workspace: dir, recursion_limit: tools ? 4 : 1, tool_selection: {tool_ids: []} } }));
   const env = { ...process.env, TASK_CONFIG:path, DIAGENT_TASK_PROTOCOL_DIR:join(dir, 'private') };
+  const ready = [], calls = [];
+  const channel = socketServer(client => client.once('data', data => {
+    const {method,params} = JSON.parse(data);
+    if (method === 'ready') ready.push(params.session_id);
+    let value;
+    if (method === 'ready') value = params;
+    if (method === 'describe') value = {tools:[{name:'lookup',description:'read',
+      inputSchema:{type:'object',properties:{turn:{type:'integer'}}}}]};
+    if (method === 'request') {
+      calls.push([ready.at(-1),params.arguments.turn]);
+      value = {state:'succeeded',result:{content:[{type:'text',text:'answer-'+params.arguments.turn}],isError:false}};
+    }
+    client.end(JSON.stringify({ok:true,value})+'\n');
+  }));
+  const listen = () => new Promise(resolve => channel.listen(env.DIOS_TOOL_SOCKET,resolve));
+  const disconnect = () => new Promise(resolve => channel.close(resolve));
+  if (tools) {
+    env.DIOS_TOOL_SOCKET = join(dir,'channel.sock');
+    await listen();
+    t.after(() => channel.listening && channel.close());
+  }
   const entry = 'dist/task/managed.js';
   const initial = {op:'submit',owner:'first',previous:null,scope:'one',
     run_id:'run-first',attempt_id:'attempt-first',input:JSON.stringify({prompt:'marker-first'})};
@@ -48,6 +79,7 @@ test('resident keeps the DSH child and context only after a matching release', {
   const result = async owner => {
     for (let i=0;i<60;i++){
       const status=await call({op:'status',owner});
+      assert.notEqual(status.state,'failed');
       if(status.frames.at(-1)?.type==='result') return status.frames;
       await delay(80);
     }
@@ -62,7 +94,15 @@ test('resident keeps the DSH child and context only after a matching release', {
   assert.equal((await submit('second','first')).ok,false);
   const release={op:'release',owner:'first',session_id:first[0].session_id,receipt:first[1].result.evidence[0]};
   assert.equal((await call({...release,receipt:'wrong'})).ok,false);
+  if (tools) {
+    assert.equal((await call(release)).ok,false);
+    await disconnect();
+  }
   assert.equal((await call(release)).status,'released');
+  if (tools) {
+    await listen();
+    assert.equal((await call(release)).status,'released');
+  }
   assert.equal((await submit('second','first','other')).ok,false);
   assert.equal((await submit('second','first')).ok,true);
   assert.equal((await call(release)).ok,false);
@@ -70,10 +110,19 @@ test('resident keeps the DSH child and context only after a matching release', {
   const second=await result('second');
   assert.notEqual(first[0].session_id,second[0].session_id);
   assert.notEqual(first[1].result.evidence[0],second[1].result.evidence[0]);
-  assert.equal(requests.length,2);
+  assert.equal(requests.length,tools ? 4 : 2);
   assert.match(requests[1],/marker-first/);
-  assert.match(requests[1],/marker-second/);
+  assert.match(requests.at(-1),/marker-second/);
   if(pid!==undefined) assert.equal((await children()).trim(),pid);
+  if (tools) {
+    assert.deepEqual(ready,[first[0].session_id,second[0].session_id]);
+    assert.deepEqual(calls,[[first[0].session_id,1],[second[0].session_id,3]]);
+    assert.match(requests[1],/answer-1/);
+    assert.match(requests[3],/answer-3/);
+    assert.ok(requests.every(body => body.includes('mcp__dios__lookup')));
+    await disconnect();
+    return;
+  }
   const details = {op:'result',owner:'second',session_id:second[0].session_id};
   assert.equal((await call({...details,session_id:'wrong'})).ok,false);
   assert.equal((await call(details)).status,'completed');
@@ -91,7 +140,7 @@ test('resident keeps the DSH child and context only after a matching release', {
     await delay(80);
   }
   assert.fail('missing failure');
-});
+}
 
 test('resident shutdown cancels pending initialization', {timeout:8000}, async t => {
   const dir=await mkdtemp(join(tmpdir(),'initializing-'));
