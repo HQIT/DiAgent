@@ -33,6 +33,20 @@ DiOS Worker 通过 `node --disable-sigusr1 dist/task/managed.js` 执行一次任
 
 终态的 `output_sha256` 覆盖 Task v2 结果文件原始字节。旧成功回执可重读，缺少失败回执的旧任务保持 `incomplete`。DiOS 仍负责核验当前权限、退出证据及工具结算。此查询入口供后续 Worker 对接，按需执行路径保持原样。
 
+#### 按 Attempt 释放
+
+DiOS 持久确认处置后，受信调用方可执行 `node --disable-sigusr1 dist/task/managed.js --release`。沿用查询绑定，另传 `DIAGENT_TASK_RECEIPT`，值取成功的 `result.evidence[0]` 或失败的 `evidence[0]`。回执用于匹配结果。调用权限由 Worker 和私有协议目录的访问控制保证。
+
+DSH 退出时关闭会话并清理临时主目录。释放命令只移除本次 Attempt 的空 `private/`，无需模型凭据或工具通道。保留工作区、产物、绑定和结果证据，重复释放返回已记录的结论。
+
+| 状态 | 处置 |
+|---|---|
+| `released` | 本地临时目录已清理。凭据失效和实例隔离仍由 Worker 核验 |
+| `quarantined` | 目录有残留、无法清理或旧任务缺少专属目录。使用独立模型代理的任务缺少代理退出及外部凭据清理证明，也返回此状态。隔离实例，保留原结果 |
+| `incomplete` | 终态证据或释放结论尚未发布。稍后补查，持续未决时隔离实例 |
+
+绑定冲突或命令异常时禁止复用。当前仅提供适配器入口，Worker 尚未自动调用或启用保温。
+
 部署时使用派生镜像覆盖 `task-base` 的默认 ENTRYPOINT，确保停止信号可达 Node 进程。启用工具时须在镜像内为 `python3 -I` 安装公开的 `dios-sdk`（验证版本 0.1.23）。将 `DIAGENT_TASK_PROTOCOL_DIR` 指向工作区外私有、可写的持久目录，同一 Attempt 的所有投递须共享该目录，直至 DiOS 确认处置。丢失目录会丢失去重依据。强制终止可能来不及写本地标记，Worker 须独立核验退出。独立文件入口保持原样，当前不声明受管生产准入。
 
 ## 运行时协作

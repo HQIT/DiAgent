@@ -2,7 +2,7 @@
 import { DeepSeekHarness, validatedSessionEvent } from '@deepseek-ai/dsh-sdk-client';
 import { pluginRecordOf, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -41,7 +41,7 @@ export async function runDshTask(
   checkpoint?: PersistentDshTurn,
   onTaskEvent?: (event: SessionEvent) => Promise<void>,
   trace: { traceStreamTokens?: boolean; onTraceEvent?: (info: TraceEventInfo) => Promise<void>;
-    sessionId?: string; onHarnessActive?: (active: boolean) => void } = {},
+    scratch?: string; sessionId?: string; onHarnessActive?: (active: boolean) => void } = {},
 ): Promise<string> {
   const managedModel = config.managedModelSocket || config.managedModelRefresh;
   await using bridge = managedModel ? await openTaskModelBridge(config.model, {
@@ -71,8 +71,9 @@ export async function runDshTurn(
   writeProfile: (home: string) => Promise<string>,
   signal: AbortSignal,
   log: (message: string) => void,
-  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, onTaskEvent, onTraceEvent, sessionId: requestedSessionId, onHarnessActive }: {
+  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, scratch, onTaskEvent, onTraceEvent, sessionId: requestedSessionId, onHarnessActive }: {
     traceStreamTokens?: boolean;
+    scratch?: string;
     sessionId?: string;
     onHarnessActive?: (active: boolean) => void;
     onTraceEvent?: (info: TraceEventInfo) => Promise<void>;
@@ -85,9 +86,11 @@ export async function runDshTurn(
     onToolStreamEvent?: (event: SessionEvent<'assistant/message' | 'tool/call' | 'tool/result'>) => Promise<void>;
   } = {},
 ): Promise<string> {
-  const home = checkpoint?.home ?? await mkdtemp(join(tmpdir(), 'diagent-dsh-'));
+  const home = checkpoint?.home ?? await mkdtemp(join(scratch ?? tmpdir(), 'diagent-dsh-'));
   if (checkpoint) await mkdir(home, { recursive: true });
+  const pending = scratch && !checkpoint ? join(scratch, 'cleanup_pending') : undefined;
   try {
+    if (pending) await writeFile(pending, '', { flag: 'wx' });
     const patch = await writeProfile(home);
     signal.throwIfAborted();
     await using harness = new DeepSeekHarness({
@@ -185,6 +188,14 @@ export async function runDshTurn(
       }
     }
   } finally {
-    if (!checkpoint) await rm(home, { recursive: true, force: true });
+    if (!checkpoint) {
+      try {
+        await rm(home, { recursive: true, force: true });
+        if (pending) await unlink(pending);
+      } catch (error) {
+        // The existing marker prevents release even if scratch has become read-only.
+        if (!pending) throw error;
+      }
+    }
   }
 }

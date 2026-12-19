@@ -1,7 +1,7 @@
 /** DiOS jsonl-v1 entry. The Worker owns dispatch, authorization and final acceptance. */
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rmdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { runDshTask } from '../dsh/task-runtime.js';
@@ -29,7 +29,8 @@ async function waitForWorker(socket: string, session: string, signal: AbortSigna
 }
 
 async function main(env: NodeJS.ProcessEnv) {
-  const query = process.argv[2] === '--get-result';
+  const release = process.argv[2] === '--release';
+  const query = release || process.argv[2] === '--get-result';
   if (process.argv.length !== (query ? 3 : 2)) throw new Error('Unknown operation');
   const { DIOS_RUN_ID: run, DIOS_ATTEMPT_ID: attempt, DIOS_WORK_INPUT: raw,
     DIAGENT_TASK_PROTOCOL_DIR: root, DIAGENT_TASK_RESUME_SESSION: expected } = env;
@@ -41,12 +42,14 @@ async function main(env: NodeJS.ProcessEnv) {
     throw new Error('Invalid prompt');
   }
   const directory = join(root, digest(attempt));
+  const scratch = join(directory, 'private');
   const binding = join(directory, 'binding.json');
   const resultPath = join(directory, 'result.json');
   const hash = digest(raw);
   const local = { ...env, DIAGENT_TASK_PROTOCOL_DIR: directory, OUTPUT_DIR: directory,
     DIAGENT_ENABLE_DIOS_EVENTS: 'false', DIAGENT_TASK_PAUSE_ON_LIMIT: 'false' };
   let session_id: string;
+  let privateOnly = false;
   const receiptFor = (data: string) => digest(JSON.stringify([run, attempt, hash, session_id, digest(data)]));
   const seal = (status: string) => join(directory, status + '.sha256');
   const publish = async (file: string, content: string) => {
@@ -78,7 +81,10 @@ async function main(env: NodeJS.ProcessEnv) {
       if (!isAbsolute(env.DIOS_TOOL_SOCKET)) throw new Error('Invalid Worker channel');
       config.workerMcp = { socket: env.DIOS_TOOL_SOCKET, session: session_id };
     }
-    await publish(binding, JSON.stringify({ run, attempt, hash, session_id }));
+    await mkdir(scratch, { mode: 0o700 });
+    // Broker exit and external credential teardown are not attested by the adapter.
+    privateOnly = !config.managedModelSocket && !config.managedModelRefresh;
+    await publish(binding, JSON.stringify({ run, attempt, hash, session_id, privateOnly }));
     const cancellation = new AbortController();
     const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(1_800_000)]);
     const pending = join(directory, 'stop_pending');
@@ -95,7 +101,7 @@ async function main(env: NodeJS.ProcessEnv) {
       signal.throwIfAborted();
       reply = await runDshTask(config, protocol.runDirectory, signal,
         () => {}, undefined, event => protocol.observe(event),
-        { sessionId: session_id, onHarnessActive: value => { active = value; } });
+        { scratch, sessionId: session_id, onHarnessActive: value => { active = value; } });
       signal.throwIfAborted();
       if (!reply.trim()) throw new Error('Empty result');
     } catch (error) {
@@ -112,7 +118,8 @@ async function main(env: NodeJS.ProcessEnv) {
         await protocol.finish('failed', config, '', 'engine_error');
       }
       await publish(seal('failed'), receiptFor(await readFile(resultPath, 'utf8')));
-      throw error;
+      // A sealed failure is final even when the engine reported a missing file.
+      throw new Error('Execution failed', { cause: error });
     } finally {
       signal.removeEventListener('abort', recordStop);
       process.off('SIGTERM', cancel).off('SIGINT', cancel);
@@ -121,6 +128,7 @@ async function main(env: NodeJS.ProcessEnv) {
   } else {
     const saved = JSON.parse(await readFile(binding, 'utf8'));
     session_id = saved.session_id;
+    privateOnly = saved.privateOnly === true;
     if (saved.run !== run || saved.attempt !== attempt || saved.hash !== hash
         || !session_id || (expected && expected !== session_id)) throw new Error('Attempt conflict');
     if (!query) emit({ type: 'session', session_id });
@@ -144,10 +152,32 @@ async function main(env: NodeJS.ProcessEnv) {
     if (saved === undefined) return emit({ ...identity, status: 'incomplete' });
     if (saved !== receipt) throw new Error('Receipt conflict');
   }
-  if (result.status === 'failed') {
-    if (result.error_code !== 'engine_error' && await read(join(directory, 'stopped')) !== session_id) {
-      throw new Error('Stop conflict');
+  if (result.status === 'failed' && result.error_code !== 'engine_error'
+      && await read(join(directory, 'stopped')) !== session_id) throw new Error('Stop conflict');
+  if (release) {
+    if (env.DIAGENT_TASK_RECEIPT !== 'sha256:' + receipt) throw new Error('Release conflict');
+    // Keep the exclusive marker even after a crash. Never retry destructive work on uncertain state.
+    const marker = join(directory, 'release');
+    const outcome = join(marker, 'outcome.json');
+    try {
+      await mkdir(marker, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const saved = await read(outcome);
+      if (!saved) return emit({ ...identity, status: 'incomplete' });
+      const prior = JSON.parse(saved);
+      if (prior.receipt !== receipt || !['released', 'quarantined'].includes(prior.status)) {
+        throw new Error('Release conflict');
+      }
+      return emit({ ...identity, status: prior.status, evidence: ['sha256:' + receipt] });
     }
+    // Only an empty, Attempt-local home is eligible for release.
+    const empty = await rmdir(scratch).then(() => true, () => false);
+    const status = empty && privateOnly ? 'released' : 'quarantined';
+    await publish(outcome, JSON.stringify({ receipt, status }));
+    return emit({ ...identity, status, evidence: ['sha256:' + receipt] });
+  }
+  if (result.status === 'failed') {
     return emit({ ...identity, status: 'failed', error_code: result.error_code, output_sha256: digest(data),
       evidence: ['sha256:' + receipt] });
   }
