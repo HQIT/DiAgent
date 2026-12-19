@@ -118,7 +118,8 @@ async function main(env: NodeJS.ProcessEnv) {
         await protocol.finish('failed', config, '', 'engine_error');
       }
       await publish(seal('failed'), receiptFor(await readFile(resultPath, 'utf8')));
-      throw error;
+      // A sealed failure is final even when the engine reported a missing file.
+      throw new Error('Execution failed', { cause: error });
     } finally {
       signal.removeEventListener('abort', recordStop);
       process.off('SIGTERM', cancel).off('SIGINT', cancel);
