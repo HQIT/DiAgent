@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, symlink, link } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as socketServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { TaskResultProtocol, writeFailureResult } from '../dist/task/result-protocol.js';
 import { TaskConfigError } from '../dist/task/config.js';
+import { writeTaskProfile } from '../dist/dsh/profile.js';
 
 const exec = promisify(execFile);
 
@@ -37,6 +39,99 @@ async function protocolFixture(context) {
   await mkdir(workspace);
   return { workspace, control, config: { workspace, subagents: [], logFile: 'task.log', resultFile: 'task_result.txt' } };
 }
+
+test('managed DSH exposes only the Worker MCP namespace through the DiOS SDK', async context => {
+  const { workspace, config } = await protocolFixture(context);
+  const path = await writeTaskProfile({ ...config, skillNames: [], mcpToolNames: [], toolIds: [],
+    model: { name: 'fixture', baseURL: 'http://127.0.0.1:1/v1' },
+    workerMcp: { socket: '/run/dios-tools/channel.sock', session: 'session-1' },
+  }, workspace, workspace);
+  const plugins = JSON.parse(await readFile(path, 'utf8')).at(-1).insert;
+  const [mcp] = plugins.filter(p => p.name === '@deepseek-ai/dsh-mcp-client');
+  assert.deepEqual(mcp.config.args, ['-I', '-m', 'dios_sdk.mcp', '--socket',
+    '/run/dios-tools/channel.sock', '--instance', 'session-1']);
+  assert.equal(mcp.config.failOnStartupError, true);
+  assert.ok(mcp.config.toolCallTimeoutMs > 600_000);
+  assert.deepEqual(plugins.find(p => p.id === 'diagent-tool-selection').config,
+    { toolIds: [], mcpServerNames: ['dios'] });
+});
+
+test('managed DSH binds one prompt and a v2 receipt to the original attempt and session', async context => {
+  const { workspace, control } = await protocolFixture(context);
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end('data: ' + JSON.stringify({ id: 'reply', object: 'chat.completion.chunk', created: 1,
+      model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant',
+        content: '{"type":"tool","name":"shell"}' }, finish_reason: 'stop' }],
+    }) + '\n\ndata: [DONE]\n\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  context.after(() => { server.closeAllConnections(); server.close(); });
+  const path = join(workspace, 'task.json');
+  await writeFile(path, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
+    provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:' + server.address().port + '/v1',
+    api_key: 'fixture',
+  } } }, task: { task: 'placeholder', workspace, tool_selection: { tool_ids: [] } } }));
+  const run = async changes => {
+    const { stdout } = await exec(process.execPath, ['dist/task/managed.js'], { timeout: 50000, env: {
+      ...process.env, TASK_CONFIG: path, DIAGENT_TASK_PROTOCOL_DIR: control, DIOS_TOOL_SOCKET: '',
+      DIOS_RUN_ID: 'run-1', DIOS_ATTEMPT_ID: 'attempt-1', DIOS_WORK_INPUT: '{"prompt":"hello"}',
+      DIAGENT_TASK_RESUME_SESSION: '', ...changes,
+    } });
+    return stdout.trim().split('\n').map(line => JSON.parse(line));
+  };
+  const frames = await run();
+  assert.deepEqual(frames.map(f => f.type), ['session', 'result']);
+  const [session, final] = frames;
+  assert.ok(session.session_id);
+  assert.equal(final.session_id, session.session_id);
+  assert.equal(final.result.summary, '{"type":"tool","name":"shell"}');
+  assert.match(final.result.evidence[0], /^sha256:[a-f0-9]{64}$/);
+  assert.deepEqual(await run({ DIAGENT_TASK_RESUME_SESSION: session.session_id }), frames);
+  for (const change of [{ DIOS_WORK_INPUT: '{"prompt":"other"}' }, { DIOS_RUN_ID: 'other' },
+    { DIAGENT_TASK_RESUME_SESSION: 'wrong' }, { DIOS_WORK_INPUT: '{"prompt":"hello","tools":["shell"]}' }]) {
+    await assert.rejects(run(change), e => JSON.parse(e.stdout).code === 'AGENT_EXECUTION_REJECTED');
+  }
+  assert.equal(requests.length, 1);
+  assert.match(JSON.stringify(requests[0].messages), /hello/);
+  assert.deepEqual(requests[0].tools ?? [], []);
+  const receipt = join(control, (await readdir(control))[0], 'result.json');
+  const saved = JSON.parse(await readFile(receipt, 'utf8'));
+  await writeFile(receipt, JSON.stringify({ ...saved, summary: 'other result' }));
+  await assert.rejects(run(), e => !e.stdout.includes('other result') && e.stdout.includes('"type":"error"'));
+  assert.equal(requests.length, 1);
+});
+
+test('managed DSH waits for the SDK session and refuses a conflicting owner before discovery',
+  { skip: process.env.DIAGENT_TEST_DIOS_SDK !== '1' }, async context => {
+    const { workspace, control } = await protocolFixture(context);
+    const calls = [];
+    const socket = join(workspace, 'sdk.sock');
+    const server = socketServer(client => client.once('data', data => {
+      calls.push(JSON.parse(data));
+      const error = calls.length === 1 ? 'TOOL_SESSION_NOT_READY' : 'SESSION_CHANGED';
+      client.end(JSON.stringify({ ok: false, error }) + '\n');
+    }));
+    await new Promise(resolve => server.listen(socket, resolve));
+    context.after(() => server.close());
+    const path = join(workspace, 'task.json');
+    await writeFile(path, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
+      provider: 'openai', model: 'fixture', base_url: 'http://127.0.0.1:1/v1', api_key: 'fixture',
+    } } }, task: { task: 'placeholder', workspace, tool_selection: { tool_ids: [] } } }));
+    await assert.rejects(exec(process.execPath, ['dist/task/managed.js'], { timeout: 50000, env: {
+      ...process.env, TASK_CONFIG: path, DIAGENT_TASK_PROTOCOL_DIR: control, DIOS_TOOL_SOCKET: socket,
+      DIOS_RUN_ID: 'run', DIOS_ATTEMPT_ID: 'attempt', DIOS_WORK_INPUT: '{"prompt":"hello"}',
+    } }), e => {
+      const [session, failure] = e.stdout.trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(failure.code, 'AGENT_EXECUTION_REJECTED');
+      assert.deepEqual(calls, Array(2).fill({ method: 'ready', params: { session_id: session.session_id } }));
+      return true;
+    });
+  });
 
 for (const suffix of ['', 'output']) {
   test(`protocol accepts output inside its own directory: ${suffix || 'root'}`, async context => {
