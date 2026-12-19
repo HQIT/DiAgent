@@ -1,0 +1,12 @@
+{
+  "adapter": {
+    "contract_version": "0.2",
+    "id": "diagent-dsh",
+    "version": "0.1.0",
+    "harness": "dsh",
+    "harness_version": "0.2.2-rc.3",
+    "transport": "task-files",
+    "max_input_bytes": null
+  },
+  "capabilities": ["task-events-v1", "task-result-v2"]
+}

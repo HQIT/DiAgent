@@ -4,6 +4,10 @@
 
 运行时集成分支为 `integration/agent-runtime`，本地切换见 [运行时协作](../README.md#运行时协作)。TypeScript + DSH 是默认实现，旧镜像仅用于切换验证与回滚。
 
+## 统一运行契约 0.2
+
+- [x] P0-01 [DSH 能力声明与样例](../README.md#智能体运行时适配层)。[协议测试](../tests/task-protocol-schema.test.mjs)核对发布版本、字段、暂停条件和事件步数。独立代码及设计评审要求的默认模型和步进事件已补齐。DiOS #56、#44 跟踪执行准入。
+
 ## #13 可选 Pydantic AI 适配器
 
 [#13](https://github.com/HQIT/DiAgent/pull/13) 已拆分关闭。[#14](https://github.com/HQIT/DiAgent/pull/14)、[#15](https://github.com/HQIT/DiAgent/pull/15)、[#16](https://github.com/HQIT/DiAgent/pull/16) 已依次合入，更名时提交为 `c91c53a`。

@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://diagent.local/schema/adapter.schema.json",
+  "title": "Runtime contract 0.2 package declaration fragment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["adapter", "capabilities"],
+  "properties": {
+    "adapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract_version", "id", "version", "harness", "harness_version", "transport", "max_input_bytes"],
+      "properties": {
+        "contract_version": { "const": "0.2" },
+        "id": { "$ref": "#/definitions/name" },
+        "version": { "$ref": "#/definitions/version" },
+        "harness": { "$ref": "#/definitions/name" },
+        "harness_version": { "$ref": "#/definitions/version" },
+        "transport": { "enum": ["task-files", "jsonl-v1"] },
+        "max_input_bytes": { "type": ["integer", "null"], "minimum": 1, "description": "null means unverified, never unlimited" }
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["task-events-v1", "task-result-v2", "tool-interception", "isolated-context", "confirmed-cancellation"] }
+    }
+  },
+  "definitions": {
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,79}$" },
+    "version": { "type": "string", "pattern": "^[0-9][A-Za-z0-9.+_-]{0,79}$" }
+  }
+}

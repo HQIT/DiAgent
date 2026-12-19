@@ -2,6 +2,12 @@
 
 DiAgent 为 DiOS 适配不同的 Agent 和 Harness。默认实现基于 TypeScript 与 DeepSeek Harness（DSH），提供任务、常驻服务和控制器镜像。[Pydantic AI](templates/pydantic-ai/README.md) 是可选的受管任务适配器。DiOS 负责调度、E2AG 授权和审批。详见 [集成进度](docs/TODO.md)。
 
+## 智能体运行时适配层
+
+[契约 0.2 声明格式](schema/adapter.schema.json)供内置与第三方 Adapter 填写能力包声明中的 `adapter` 与 `capabilities`。[DSH 文件入口](schema/dsh-adapter.json)仅声明 Task 事件 v1 和结果 v2。输入上限为 `null` 表示尚未核定。DiOS 按已核验的包版本、执行配置与 E2AG 权限准入。声明本身不授予权限。
+
+[输入与事件样例](schema/dsh-task.example.json)中的 `turn/end` 只表示一轮结束。`paused` 保留检查点，等待继续。`completed` 提供本次任务结果，仍须 DiOS 核验。样例使用占位模型，两个结果代表不同执行情况。当前文件入口未声明 Worker JSONL、实例保温或运行中接续。
+
 ## 运行时协作
 
 运行时及适配器 PR 以 `integration/agent-runtime` 为目标。默认分支仍为 `master`。已有功能分支可继续使用，提交 PR 时选择新目标。

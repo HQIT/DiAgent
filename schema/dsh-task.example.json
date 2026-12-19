@@ -1,0 +1,29 @@
+{
+  "input": {
+    "models": { "default_model": "fixture", "models": { "fixture": { "provider": "openai", "model": "fixture", "base_url": "https://example.invalid/v1" } } },
+    "task": {
+      "task": "Summarize the input.", "recursion_limit": 1, "on_step_limit": "pause",
+      "tool_selection": { "tool_ids": [] }
+    }
+  },
+  "turn": { "type": "turn/end", "data": { "reason": { "kind": "completed" } } },
+  "paused": {
+    "events": [
+      { "version": 1, "seq": 1, "at": 1000, "type": "started" },
+      { "version": 1, "seq": 2, "at": 1050, "type": "step_started", "steps": 1 },
+      { "version": 1, "seq": 3, "at": 1100, "type": "finished", "status": "paused" }
+    ],
+    "result": {
+      "version": 2, "status": "paused", "summary": "", "steps": 1, "artifacts": [],
+      "checkpoint_ref": "a3d32bc8-a4fa-411e-bd7f-52216e09a901"
+    }
+  },
+  "completed": {
+    "events": [
+      { "version": 1, "seq": 1, "at": 2000, "type": "started" },
+      { "version": 1, "seq": 2, "at": 2050, "type": "step_started", "steps": 1 },
+      { "version": 1, "seq": 3, "at": 2100, "type": "finished", "status": "completed" }
+    ],
+    "result": { "version": 2, "status": "completed", "summary": "Summary ready.", "steps": 1, "artifacts": [] }
+  }
+}
