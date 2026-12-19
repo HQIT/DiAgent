@@ -6,7 +6,7 @@
 
 ## 统一运行契约 0.2
 
-- [x] P1-14 [按 Attempt 释放](../README.md#按-attempt-释放)。代码与设计评审确认独立模型代理缺少退出证明，此类任务保留隔离状态。临时目录清理异常保留原结果。缺少模型刷新文件时，封存失败与重放返回同一错误，Node 24 任务容器和本地各 2 项验证通过。Linux 下 7 项定向测试通过，覆盖并发重放、跨绑定拒绝、工具通道撤除、旧释放迟到、残留和中断。Worker 自动通知与复用准入仍待 DiOS 对接。
+- [x] P1-14 [按 Attempt 释放](../README.md#按-attempt-释放)。代码与设计评审确认独立模型代理缺少退出证明，此类任务保留隔离状态。预写清理标记，删除失败且临时目录不可写时仍保留原结果，返回隔离。缺少模型刷新文件时，封存失败与重放返回同一错误，Node 24 任务容器和本地各 2 项验证通过。Linux 下 7 项定向测试通过，覆盖并发重放、跨绑定拒绝、工具通道撤除、旧释放迟到、残留和中断。Worker 自动通知与复用准入仍待 DiOS 对接。
 
   构建后执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed (DSH binds|cancel|DSH waits|release)" tests/task-result-protocol.test.mjs`。
 

@@ -2,7 +2,7 @@
 import { DeepSeekHarness, validatedSessionEvent } from '@deepseek-ai/dsh-sdk-client';
 import { pluginRecordOf, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -88,7 +88,9 @@ export async function runDshTurn(
 ): Promise<string> {
   const home = checkpoint?.home ?? await mkdtemp(join(scratch ?? tmpdir(), 'diagent-dsh-'));
   if (checkpoint) await mkdir(home, { recursive: true });
+  const pending = scratch && !checkpoint ? join(scratch, 'cleanup_pending') : undefined;
   try {
+    if (pending) await writeFile(pending, '', { flag: 'wx' });
     const patch = await writeProfile(home);
     signal.throwIfAborted();
     await using harness = new DeepSeekHarness({
@@ -186,10 +188,14 @@ export async function runDshTurn(
       }
     }
   } finally {
-    if (!checkpoint) await rm(home, { recursive: true, force: true }).catch(async error => {
-      if (!scratch) throw error;
-      // Preserve the turn result. A managed cleanup fault prevents release.
-      await writeFile(join(scratch, 'cleanup_failed'), '', { flag: 'wx' });
-    });
+    if (!checkpoint) {
+      try {
+        await rm(home, { recursive: true, force: true });
+        if (pending) await unlink(pending);
+      } catch (error) {
+        // The existing marker prevents release even if scratch has become read-only.
+        if (!pending) throw error;
+      }
+    }
   }
 }

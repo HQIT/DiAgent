@@ -161,9 +161,17 @@ test('managed DSH binds one prompt and a v2 receipt to the original attempt and 
   await writeFile(preload, `
     import fs from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
-    const remove = fs.rm;
+    const remove = fs.rm, write = fs.writeFile;
+    let blocked = false;
+    fs.writeFile = async (path, ...args) => {
+      if (blocked && String(path).includes('/private/')) throw new Error('read-only scratch');
+      return write(path, ...args);
+    };
     fs.rm = async (path, ...args) => {
-      if (String(path).includes('diagent-dsh-')) throw new Error('busy');
+      if (String(path).includes('diagent-dsh-')) {
+        blocked = true;
+        throw new Error('busy');
+      }
       return remove(path, ...args);
     };
     syncBuiltinESMExports();
