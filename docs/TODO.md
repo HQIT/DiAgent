@@ -6,7 +6,9 @@
 
 ## 统一运行契约 0.2
 
-- [x] P1-14 [按 Attempt 释放](../README.md#按-attempt-释放)。代码与设计评审确认独立模型代理缺少退出证明，此类任务保留隔离状态。预写清理标记，删除失败且临时目录不可写时仍保留原结果，返回隔离。缺少模型刷新文件时，封存失败与重放返回同一错误，Node 24 任务容器和本地各 2 项验证通过。Linux 下 7 项定向测试通过，覆盖并发重放、跨绑定拒绝、工具通道撤除、旧释放迟到、残留和中断。Worker 自动通知与复用准入仍待 DiOS 对接。
+- [x] [受管 DSH 常驻](../README.md#同一工作范围内常驻)。同范围串行复用，逐次签发回执。代码与设计评审指出的初始化取消、失败回执读取均有[定向用例](../tests/managed-resident.test.mjs)。Linux 构建及 8 项相关测试通过。DiOS 本地 Docker 联验使用真实 DSH 和固定响应模型，跨范围重启后请求不含前一范围的内容。带工具任务保留按需路径。
+
+- [x] P1-14 [按 Attempt 释放](../README.md#按-attempt-释放)。代码与设计评审确认独立模型代理缺少退出证明，此类任务保留隔离状态。预写清理标记，删除失败且临时目录不可写时仍保留原结果，返回隔离。缺少模型刷新文件时，封存失败与重放返回同一错误，Node 24 任务容器和本地各 2 项验证通过。Linux 下 7 项定向测试通过，覆盖并发重放、跨绑定拒绝、工具通道撤除、旧释放迟到、残留和中断。常驻入口由 DiOS Worker 发起释放并裁定复用。
 
   构建后执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed (DSH binds|cancel|DSH waits|release)" tests/task-result-protocol.test.mjs`。
 

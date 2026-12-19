@@ -148,6 +148,11 @@ test('DSH declaration pins the shipped versions and only the existing task forma
   const pkg = await schema('../package.json');
   const declaration = await schema('dsh-adapter.json');
   assert.ok(validate(declaration), ajv.errorsText(validate.errors));
+  const resident = await schema('dsh-resident-adapter.json');
+  assert.ok(validate(resident), ajv.errorsText(validate.errors));
+  assert.equal(resident.adapter.harness_version, pkg.dependencies['@deepseek-ai/dsh']);
+  assert.equal(resident.adapter.transport, 'jsonl-v1');
+  assert.ok(resident.capabilities.includes('resident-jsonl-v1'));
   const { adapter, capabilities } = declaration;
   assert.equal(adapter.version, pkg.version);
   assert.equal(adapter.harness_version, pkg.dependencies['@deepseek-ai/dsh']);

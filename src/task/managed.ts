@@ -4,7 +4,8 @@ import { execFile } from 'node:child_process';
 import { mkdir, readFile, rename, rmdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { runDshTask } from '../dsh/task-runtime.js';
+import { residentEntry } from './resident.js';
+import { runDshTask, type ResidentDsh } from '../dsh/task-runtime.js';
 import { loadTaskConfig } from './config.js';
 import { TaskResultProtocol } from './result-protocol.js';
 
@@ -28,10 +29,9 @@ async function waitForWorker(socket: string, session: string, signal: AbortSigna
   }
 }
 
-async function main(env: NodeJS.ProcessEnv) {
-  const release = process.argv[2] === '--release';
-  const query = release || process.argv[2] === '--get-result';
-  if (process.argv.length !== (query ? 3 : 2)) throw new Error('Unknown operation');
+async function main(env: NodeJS.ProcessEnv, op: string | undefined, emit: (frame: object) => void, resident?: ResidentDsh, shutdown?: AbortSignal) {
+  const release = op === '--release';
+  const query = release || op === '--get-result';
   const { DIOS_RUN_ID: run, DIOS_ATTEMPT_ID: attempt, DIOS_WORK_INPUT: raw,
     DIAGENT_TASK_PROTOCOL_DIR: root, DIAGENT_TASK_RESUME_SESSION: expected } = env;
   if (!run || !attempt || !root || !isAbsolute(root) || !raw || Buffer.byteLength(raw) > 16384) {
@@ -73,6 +73,16 @@ async function main(env: NodeJS.ProcessEnv) {
     const config = await loadTaskConfig(local);
     if (config.toolIds?.length !== 0 || config.subagents.length || config.mcpConfigPath
         || config.onStepLimit === 'pause' || config.mcpToolNames.length) throw new Error('Unsupported profile');
+    if (resident) {
+      shutdown?.throwIfAborted();
+      if (config.managedModelSocket || config.managedModelRefresh || env.DIOS_TOOL_SOCKET
+          || config.hostTools?.length || config.skillNames?.length || config.maxToolRounds !== undefined) {
+        throw new Error('Unsupported resident profile');
+      }
+      const profile = digest(JSON.stringify({...config, outputDir: undefined, protocolDir: undefined}));
+      if (resident.profile && resident.profile !== profile) throw new Error('Profile changed');
+      resident.profile = profile;
+    }
     config.prompt = input.prompt;
     const protocol = await TaskResultProtocol.open(local, config);
     if (!protocol) throw new Error('Missing task protocol');
@@ -86,7 +96,7 @@ async function main(env: NodeJS.ProcessEnv) {
     privateOnly = !config.managedModelSocket && !config.managedModelRefresh;
     await publish(binding, JSON.stringify({ run, attempt, hash, session_id, privateOnly }));
     const cancellation = new AbortController();
-    const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(1_800_000)]);
+    const signal = AbortSignal.any([...(shutdown ? [shutdown] : []), cancellation.signal, AbortSignal.timeout(1_800_000)]);
     const pending = join(directory, 'stop_pending');
     let recording: Promise<boolean> | undefined;
     let active = false;
@@ -101,7 +111,7 @@ async function main(env: NodeJS.ProcessEnv) {
       signal.throwIfAborted();
       reply = await runDshTask(config, protocol.runDirectory, signal,
         () => {}, undefined, event => protocol.observe(event),
-        { scratch, sessionId: session_id, onHarnessActive: value => { active = value; } });
+        { resident, scratch: resident ? root : scratch, sessionId: session_id, onHarnessActive: value => { active = value; } });
       signal.throwIfAborted();
       if (!reply.trim()) throw new Error('Empty result');
     } catch (error) {
@@ -126,6 +136,7 @@ async function main(env: NodeJS.ProcessEnv) {
     }
     await protocol.finish('completed', config, reply);
   } else {
+    if (resident && !query) throw new Error('Attempt already bound');
     const saved = JSON.parse(await readFile(binding, 'utf8'));
     session_id = saved.session_id;
     privateOnly = saved.privateOnly === true;
@@ -186,7 +197,16 @@ async function main(env: NodeJS.ProcessEnv) {
   else emit({ type: 'result', session_id, result: output });
 }
 
-main(process.env).catch(error => {
+async function entry() {
+  const op = process.argv[2];
+  if (process.argv.length === 3 && (op === '--resident' || op === '--control')) return residentEntry(op, main);
+  if (process.argv.length !== 2 && !(process.argv.length === 3 && (op === '--get-result' || op === '--release'))) {
+    throw new Error('Unknown operation');
+  }
+  await main(process.env, op, emit);
+}
+
+entry().catch(error => {
   if (process.argv[2] === '--get-result' && error.code === 'ENOENT') return emit({ status: 'unknown' });
   emit({ type: 'error', code: error.code === 'ENOENT' ? 'RESULT_INCOMPLETE' : 'AGENT_EXECUTION_REJECTED' });
   process.exitCode = 1;

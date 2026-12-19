@@ -20,6 +20,14 @@ DiOS Worker 通过 `node --disable-sigusr1 dist/task/managed.js` 执行一次任
 | 请求停止 | Worker 向受管入口发送 `SIGTERM` 或 `SIGINT`。同一 Attempt 只发起一次停止，等待会话绑定或工具审批时也能中断。私有目录的 `stop_pending` 记录原会话。停止未确认时返回 `RESULT_INCOMPLETE`，不写终态，重发不重新执行 |
 | 本地已停止 | Harness 尚未启动或 SDK 确认退出后，Task v2 记录 `failed/interrupted`（超时为 `failed/timeout`），标记改为 `stopped`。JSONL 沿用 `error`，不签发成功回执。DiOS 依据取消意图、执行环境退出证据和未决工具调用裁定最终状态 |
 
+#### 同一工作范围内常驻
+
+[常驻能力声明](schema/dsh-resident-adapter.json)用于显式启用的受管 Headless 任务。任务镜像的 `ENTRYPOINT` 为 `["node","--disable-sigusr1","dist/task/managed.js"]`，Worker 追加 `--resident`，首次启动须携带已绑定的 `DIOS_CONTROL` 请求。`DIAGENT_TASK_PROTOCOL_DIR` 指向实例独占的可写临时目录（例如 tmpfs 上的 `/tmp/control`）。后续由 Worker 通过 `--control` 访问目录内的 Unix 套接字，不开放网络入口。
+
+同一实例串行处理任务。DiOS 每次核验 E2AG 权限并传入工作范围绑定。DiAgent 复核原所有者、范围和配置，复用 DSH 子进程及内部会话。每次 Attempt 单独签发会话标识和结果回执。成功释放后清理本次工作目录，保留范围内的对话。失败时可取回已封存结果，禁止继续派发。范围变化时由 Worker 销毁原实例，确认退出后重新启动。销毁后不恢复对话。
+
+常驻入口仅接受固定模型配置、空工具列表的文本任务。工具、技能、子智能体、模型代理及凭据刷新仍走原按需路径。[定向用例](tests/managed-resident.test.mjs)覆盖进程与上下文复用、绑定检查、失败结果和启动中取消。
+
 #### 按 Attempt 查询结果
 
 受信调用方可执行 `node --disable-sigusr1 dist/task/managed.js --get-result`。传入原 `DIOS_RUN_ID`、`DIOS_ATTEMPT_ID`、逐字节一致的 `DIOS_WORK_INPUT`、原会话 `DIAGENT_TASK_RESUME_SESSION` 和私有协议目录。命令只读，输出一条 JSON，可在原进程存活时重复调用。绑定或回执冲突时以非零状态退出。
