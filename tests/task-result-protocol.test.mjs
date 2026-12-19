@@ -113,6 +113,8 @@ test('managed DSH binds one prompt and a v2 receipt to the original attempt and 
   assert.deepEqual(requests[0].tools ?? [], []);
   const receipt = join(control, (await readdir(control))[0], 'result.json');
   const query = changes => run({ DIAGENT_TASK_RESUME_SESSION: session.session_id, ...changes }, '--get-result');
+  const release = changes => run({ DIAGENT_TASK_RESUME_SESSION: session.session_id,
+    DIAGENT_TASK_RECEIPT: final.result.evidence[0], TASK_CONFIG: '', ...changes }, '--release');
   const [snapshot] = await query();
   assert.equal(task.child.exitCode, null);
   assert.equal(snapshot.status, 'completed');
@@ -124,19 +126,55 @@ test('managed DSH binds one prompt and a v2 receipt to the original attempt and 
   const [pending] = await query();
   assert.equal(pending.status, 'incomplete');
   assert.equal(pending.session_id, session.session_id);
+  assert.equal((await release())[0].status, 'incomplete');
   await rename(seal + '.pending', seal);
   assert.deepEqual(await query(), [snapshot]);
   await assert.rejects(query({ DIAGENT_TASK_RESUME_SESSION: 'wrong' }));
   assert.equal((await query({ DIOS_ATTEMPT_ID: 'missing' }))[0].status, 'unknown');
   assert.equal((await readdir(control)).length, 1);
+  const scratch = join(control, (await readdir(control))[0], 'private');
+  for (const change of [{ DIAGENT_TASK_RESUME_SESSION: 'wrong' }, { DIOS_WORK_INPUT: '{"prompt":"other"}' },
+    { DIAGENT_TASK_RECEIPT: '' }, { DIOS_RUN_ID: 'other' }, { DIOS_ATTEMPT_ID: 'other' }]) {
+    await assert.rejects(release(change));
+  }
+  assert.deepEqual(await readdir(scratch), []);
+  const replies = (await Promise.all([release(), release()])).flat();
+  assert.ok(replies.every(r => ['released', 'incomplete'].includes(r.status)));
+  const released = replies.find(r => r.status === 'released');
+  assert.deepEqual(released, { run_id: 'run-1', attempt_id: 'attempt-1', session_id: session.session_id,
+    status: 'released', evidence: final.result.evidence });
+  await assert.rejects(readdir(scratch), { code: 'ENOENT' });
+  const next = join(control, createHash('sha256').update('next').digest('hex'), 'private');
+  await mkdir(next, { recursive: true });
+  await writeFile(join(next, 'keep'), 'next');
+  assert.deepEqual(await release(), [released]);
+  assert.deepEqual(await readdir(next), ['keep']);
+  assert.deepEqual(await query(), [snapshot]);
   const saved = JSON.parse(await readFile(receipt, 'utf8'));
   await writeFile(receipt, JSON.stringify({ ...saved, summary: 'other result' }));
   await assert.rejects(query(), e => !e.stdout.includes('other result'));
   await assert.rejects(run(), e => !e.stdout.includes('other result') && e.stdout.includes('"type":"error"'));
   assert.equal(requests.length, 1);
+
+  // A cleanup fault must not overwrite a completed turn.
+  const preload = join(workspace, 'cleanup.mjs');
+  await writeFile(preload, `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const remove = fs.rm;
+    fs.rm = async (path, ...args) => {
+      if (String(path).includes('diagent-dsh-')) throw new Error('busy');
+      return remove(path, ...args);
+    };
+    syncBuiltinESMExports();
+  `);
+  const [other, completed] = await run({ DIOS_ATTEMPT_ID: 'cleanup', NODE_OPTIONS: '--import=' + pathToFileURL(preload).href });
+  assert.equal(completed.type, 'result');
+  assert.equal((await release({ DIOS_ATTEMPT_ID: 'cleanup', DIAGENT_TASK_RESUME_SESSION: other.session_id,
+    DIAGENT_TASK_RECEIPT: completed.result.evidence[0] }))[0].status, 'quarantined');
 });
 
-async function managedStopFixture(context, setup) {
+async function managedStopFixture(context, setup, extra = {}) {
   const { workspace, control } = await protocolFixture(context);
   const path = join(workspace, 'task.json');
   await writeFile(path, JSON.stringify({ models: { default_model: 'fixture', models: { fixture: {
@@ -149,7 +187,7 @@ async function managedStopFixture(context, setup) {
   `);
   const env = { ...process.env, TASK_CONFIG: path, DIAGENT_TASK_PROTOCOL_DIR: control, DIOS_TOOL_SOCKET: '',
     DIOS_RUN_ID: 'run', DIOS_ATTEMPT_ID: 'attempt', DIOS_WORK_INPUT: '{"prompt":"hello"}',
-    DIAGENT_TASK_RESUME_SESSION: '' };
+    DIAGENT_TASK_RESUME_SESSION: '', ...extra };
   const run = (...args) => exec(process.execPath, [...args, 'dist/task/managed.js'], { env, timeout: 15000 });
   const first = await run('--import', pathToFileURL(preload).href).catch(e => e);
   assert.equal(first.code, 1);
@@ -161,8 +199,23 @@ async function managedStopFixture(context, setup) {
   const query = async () => JSON.parse((await exec(process.execPath, ['dist/task/managed.js', '--get-result'], {
     env: { ...env, DIAGENT_TASK_RESUME_SESSION: session_id },
   })).stdout);
-  return { dir, stdout: first.stdout, query };
+  const release = async receipt => JSON.parse((await exec(process.execPath, ['dist/task/managed.js', '--release'], {
+    env: { ...env, DIAGENT_TASK_RESUME_SESSION: session_id, DIAGENT_TASK_RECEIPT: receipt, DIOS_TOOL_SOCKET: '' },
+  })).stdout);
+  return { dir, stdout: first.stdout, query, release };
 }
+
+test('managed release requires isolation when model broker cleanup is unconfirmed', async context => {
+  const { dir, query, release } = await managedStopFixture(context, '', { DIAGENT_TASK_MODEL_REFRESH_PATH: '/missing/refresh' });
+  const failure = await query();
+  assert.equal(failure.status, 'failed');
+  assert.equal((await release(failure.evidence[0])).status, 'quarantined');
+  const record = join(dir, 'release', 'outcome.json');
+  await rename(record, record + '.pending');
+  assert.equal((await release(failure.evidence[0])).status, 'incomplete');
+  await writeFile(record, '{}');
+  await assert.rejects(release(failure.evidence[0]));
+});
 
 for (const cause of ['signal', 'timeout']) {
   test('managed cancel leaves unconfirmed ' + cause + ' stop pending on replay', async context => {
@@ -184,7 +237,7 @@ for (const cause of ['signal', 'timeout']) {
 }
 
 test('managed cancel before Harness startup needs no child exit proof', async context => {
-  const { dir, query } = await managedStopFixture(context, `
+  const { dir, query, release } = await managedStopFixture(context, `
     import fs from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
     const mkdtemp = fs.mkdtemp;
@@ -201,7 +254,15 @@ test('managed cancel before Harness startup needs no child exit proof', async co
   assert.equal(failure.error_code, 'interrupted');
   assert.match(failure.output_sha256, /^[a-f0-9]{64}$/);
   assert.deepEqual(await query(), failure);
+  const residue = join(dir, 'private', 'residue');
+  await writeFile(residue, 'unresolved');
+  const outcome = await release(failure.evidence[0]);
+  assert.equal(outcome.status, 'quarantined');
+  await rm(residue);
+  assert.deepEqual(await release(failure.evidence[0]), outcome);
+  assert.deepEqual(await query(), failure);
   await writeFile(join(dir, 'stopped'), 'wrong-session');
+  await assert.rejects(release(failure.evidence[0]));
   await assert.rejects(query);
 });
 
@@ -259,6 +320,13 @@ test('managed cancel stops DSH during SDK approval wait without repeating the to
     const dir = join(control, (await readdir(control))[0]);
     assert.equal(await readFile(join(dir, 'stopped'), 'utf8'), JSON.parse(await readFile(join(dir, 'binding.json'))).session_id);
     assert.equal(JSON.parse(await readFile(join(dir, 'result.json'))).error_code, 'interrupted');
+    await new Promise(resolve => channel.close(resolve));
+    const revoked = { ...env, TASK_CONFIG: '', DIAGENT_TASK_RESUME_SESSION: session_id };
+    const failure = await exec(process.execPath, ['dist/task/managed.js', '--get-result'], { env: revoked });
+    const cleanup = await exec(process.execPath, ['dist/task/managed.js', '--release'], {
+      env: { ...revoked, DIAGENT_TASK_RECEIPT: JSON.parse(failure.stdout).evidence[0] },
+    });
+    assert.equal(JSON.parse(cleanup.stdout).status, 'released');
     assert.ok(!(await readdir(dir)).includes('completed.sha256'));
   });
 

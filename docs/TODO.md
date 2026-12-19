@@ -6,6 +6,10 @@
 
 ## 统一运行契约 0.2
 
+- [x] P1-14 [按 Attempt 释放](../README.md#按-attempt-释放)。代码与设计评审确认独立模型代理缺少退出证明，此类任务保留隔离状态。临时目录清理异常保留原结果。Linux 下 7 项定向测试通过，覆盖并发重放、跨绑定拒绝、工具通道撤除、旧释放迟到、残留和中断。Worker 自动通知与复用准入仍待 DiOS 对接。
+
+  构建后执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed (DSH binds|cancel|DSH waits|release)" tests/task-result-protocol.test.mjs`。
+
 - [x] P1-10 [按 Attempt 查询结果](../README.md#按-attempt-查询结果)。代码与设计评审发现的回执发布间隙已修复。绑定和回执原子发布，等待回执时返回原身份及 `incomplete`。Linux 下 5 项[定向测试](../tests/task-result-protocol.test.mjs)通过，覆盖原进程存活时重读、审批等待、停止待确认及失败回执。Worker 对接与最终裁决由 DiOS 承接。
 
   构建后执行 `DIAGENT_TEST_DIOS_SDK=1 node --test --test-name-pattern="managed (DSH binds|cancel)" tests/task-result-protocol.test.mjs`。
