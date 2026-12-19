@@ -23,7 +23,7 @@
     "capabilities": {
       "type": "array",
       "uniqueItems": true,
-      "items": { "enum": ["task-events-v1", "task-result-v2", "tool-interception", "isolated-context", "confirmed-cancellation"] }
+      "items": { "enum": ["task-events-v1", "task-result-v2", "tool-interception", "isolated-context", "confirmed-cancellation", "resident-jsonl-v1"] }
     }
   },
   "definitions": {

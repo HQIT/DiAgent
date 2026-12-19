@@ -21,6 +21,19 @@ export interface PersistentDshTurn {
   budgetMarker: string;
 }
 
+// One private SDK session per authorized context. Attempt receipts stay independent.
+export class ResidentDsh {
+  readonly sessionId = randomUUID();
+  harness?: DeepSeekHarness;
+  home?: string;
+  profile?: string;
+
+  async close() {
+    await this.harness?.close();
+    if (this.home) await rm(this.home, {recursive: true, force: true});
+  }
+}
+
 export class DshTurnError extends Error {
   constructor(readonly reason: string, readonly code?: string) {
     super('DSH did not complete the task: ' + (code ? reason + ' (' + code + ')' : reason));
@@ -41,7 +54,7 @@ export async function runDshTask(
   checkpoint?: PersistentDshTurn,
   onTaskEvent?: (event: SessionEvent) => Promise<void>,
   trace: { traceStreamTokens?: boolean; onTraceEvent?: (info: TraceEventInfo) => Promise<void>;
-    scratch?: string; sessionId?: string; onHarnessActive?: (active: boolean) => void } = {},
+    resident?: ResidentDsh; scratch?: string; sessionId?: string; onHarnessActive?: (active: boolean) => void } = {},
 ): Promise<string> {
   const managedModel = config.managedModelSocket || config.managedModelRefresh;
   await using bridge = managedModel ? await openTaskModelBridge(config.model, {
@@ -71,8 +84,9 @@ export async function runDshTurn(
   writeProfile: (home: string) => Promise<string>,
   signal: AbortSignal,
   log: (message: string) => void,
-  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, scratch, onTaskEvent, onTraceEvent, sessionId: requestedSessionId, onHarnessActive }: {
+  { toolEnv, permissionMode = 'read-only', onTextDelta, onToolStreamEvent, dshBin, checkpoint, resident, scratch, onTaskEvent, onTraceEvent, sessionId: requestedSessionId, onHarnessActive }: {
     traceStreamTokens?: boolean;
+    resident?: ResidentDsh;
     scratch?: string;
     sessionId?: string;
     onHarnessActive?: (active: boolean) => void;
@@ -86,20 +100,21 @@ export async function runDshTurn(
     onToolStreamEvent?: (event: SessionEvent<'assistant/message' | 'tool/call' | 'tool/result'>) => Promise<void>;
   } = {},
 ): Promise<string> {
-  const home = checkpoint?.home ?? await mkdtemp(join(scratch ?? tmpdir(), 'diagent-dsh-'));
+  const home = resident?.home ?? checkpoint?.home ?? await mkdtemp(join(scratch ?? tmpdir(), 'diagent-dsh-'));
   if (checkpoint) await mkdir(home, { recursive: true });
-  const pending = scratch && !checkpoint ? join(scratch, 'cleanup_pending') : undefined;
+  if (resident) resident.home = home;
+  const pending = !resident && scratch && !checkpoint ? join(scratch, 'cleanup_pending') : undefined;
   try {
     if (pending) await writeFile(pending, '', { flag: 'wx' });
-    const patch = await writeProfile(home);
+    const patch = resident?.harness ? undefined : await writeProfile(home);
     signal.throwIfAborted();
-    await using harness = new DeepSeekHarness({
+    const harness = resident?.harness ?? new DeepSeekHarness({
       dshBin,
       dshHome: home,
       profile: 'sdk',
       // 初始化包含工具发现；整体截止和取消仍由调用方的 signal 控制。
       initializeTimeoutMs: 30_000,
-      patches: [patch],
+      patches: patch ? [patch] : [],
       provider: 'diagent-model',
       model: config.model.name,
       cwd: config.workspace,
@@ -117,6 +132,8 @@ export async function runDshTurn(
         DSH_MAX_TOKENS_AS_SUCCESS: 'false',
       },
     });
+    if (resident) resident.harness = harness;
+    await using disposable = resident ? undefined : harness;
     const stop = () => {
       void harness.close().catch(() => log('[dsh] shutdown_failed'));
     };
@@ -125,7 +142,7 @@ export async function runDshTurn(
       onHarnessActive?.(true);
       await harness.start();
       signal.throwIfAborted();
-      const sessionId = checkpoint?.sessionId ?? requestedSessionId ?? randomUUID();
+      const sessionId = resident?.sessionId ?? checkpoint?.sessionId ?? requestedSessionId ?? randomUUID();
       if (checkpoint?.resume) await harness.resumeSession(sessionId);
       const subscription = harness.client.subscribeSessionTree(sessionId);
       try {
@@ -183,12 +200,12 @@ export async function runDshTurn(
       signal.removeEventListener('abort', stop);
       if (onHarnessActive) {
         // Abort, confirmation and async disposal share the SDK's memoized close.
-        await harness.close();
+        if (!resident || signal.aborted) await harness.close();
         onHarnessActive(false);
       }
     }
   } finally {
-    if (!checkpoint) {
+    if (!resident && !checkpoint) {
       try {
         await rm(home, { recursive: true, force: true });
         if (pending) await unlink(pending);
