@@ -1,7 +1,7 @@
 /** DiOS jsonl-v1 entry. The Worker owns dispatch, authorization and final acceptance. */
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { runDshTask } from '../dsh/task-runtime.js';
@@ -12,13 +12,20 @@ const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 const emit = (frame: object) => process.stdout.write(JSON.stringify(frame) + '\n');
 
 // The Worker can advertise tools before it has authorized and bound this session.
-async function waitForWorker(socket: string, session: string) {
-  await promisify(execFile)('python3', ['-I', '-c', [
+async function waitForWorker(socket: string, session: string, signal: AbortSignal) {
+  const ready = promisify(execFile)('python3', ['-I', '-c', [
     'import asyncio, sys',
     'from dios_sdk import ToolChannelClient',
     'reply = asyncio.run(ToolChannelClient(sys.argv[1]).ready(sys.argv[2]))',
     'if reply.get("session_id") != sys.argv[2]: sys.exit(1)',
   ].join('\n'), socket, session], { timeout: 20_000 });
+  const stop = () => ready.child.kill();
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    await ready;
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
 }
 
 async function main(env: NodeJS.ProcessEnv) {
@@ -62,16 +69,42 @@ async function main(env: NodeJS.ProcessEnv) {
       config.workerMcp = { socket: env.DIOS_TOOL_SOCKET, session: session_id };
     }
     await writeFile(binding, JSON.stringify({ run, attempt, hash, session_id }), { flag: 'wx' });
+    const cancellation = new AbortController();
+    const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(1_800_000)]);
+    const pending = join(directory, 'stop_pending');
+    let recording: Promise<boolean> | undefined;
+    let active = false;
+    const recordStop = () => recording ??= writeFile(pending, session_id, { flag: 'wx' }).then(() => true, () => false);
+    const cancel = () => cancellation.abort();
+    signal.addEventListener('abort', recordStop, { once: true });
+    process.on('SIGTERM', cancel).on('SIGINT', cancel);
     emit({ type: 'session', session_id });
     let reply: string;
     try {
-      if (config.workerMcp) await waitForWorker(config.workerMcp.socket, session_id);
-      reply = await runDshTask(config, protocol.runDirectory, AbortSignal.timeout(1_800_000),
-        () => {}, undefined, event => protocol.observe(event), { sessionId: session_id });
+      if (config.workerMcp) await waitForWorker(config.workerMcp.socket, session_id, signal);
+      signal.throwIfAborted();
+      reply = await runDshTask(config, protocol.runDirectory, signal,
+        () => {}, undefined, event => protocol.observe(event),
+        { sessionId: session_id, onHarnessActive: value => { active = value; } });
+      signal.throwIfAborted();
       if (!reply.trim()) throw new Error('Empty result');
     } catch (error) {
-      await protocol.finish('failed', config, '', 'engine_error');
+      if (signal.aborted || active) {
+        if (!await recordStop() || active) {
+          emit({ type: 'error', code: 'RESULT_INCOMPLETE' });
+          process.exitCode = 1;
+          return;
+        }
+        const code = signal.reason?.name === 'TimeoutError' ? 'timeout' : 'interrupted';
+        await protocol.finish('failed', config, '', code);
+        await rename(pending, join(directory, 'stopped'));
+      } else {
+        await protocol.finish('failed', config, '', 'engine_error');
+      }
       throw error;
+    } finally {
+      signal.removeEventListener('abort', recordStop);
+      process.off('SIGTERM', cancel).off('SIGINT', cancel);
     }
     await protocol.finish('completed', config, reply);
   } else {
