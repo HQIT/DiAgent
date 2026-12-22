@@ -8,6 +8,27 @@ DiAgent 为 DiOS 适配不同的 Agent 和 Harness。默认实现基于 TypeScri
 
 [输入与事件样例](schema/dsh-task.example.json)中的 `turn/end` 只表示一轮结束。`paused` 保留检查点，等待继续。`completed` 提供本次任务结果，仍须 DiOS 核验。样例使用占位模型，两个结果代表不同执行情况。当前文件入口未声明 Worker JSONL、实例保温或运行中接续。
 
+### 入口与传输方式
+
+每份 Adapter 声明用 `adapter.transport` 指定一个入口。镜像可以只提供 Task 或 Service，也可以分别声明两个入口。
+
+| 入口 | `transport` | 调用方式 |
+| --- | --- | --- |
+| Task | `task-files` | 将任务事件和结果分别写入 `events.ndjson` 和 `result.json`。 |
+| Task | `jsonl-v1` | 向标准输出逐行写入 JSON 消息，由 Worker 读取。 |
+| Service | `service-http-v1` | `POST /v1/chat/completions`，用 `messages` 传递对话。默认返回 JSON，设置 `stream: true` 时返回 SSE。 |
+
+[Service 文本对话样例](schema/service-http.example.json)并列展示请求、两种成功回复和错误帧。线上只发送 `request` 的内容。`model` 可省略，填写模型名不授予访问权限。按 [JSON Schema](schema/service-http.schema.json) 根节点校验请求。
+
+**本轮文本约定**要求正文含非空白文本。两种回复的完成条件如下。
+
+- JSON 按 `definitions.response` 校验，每个选项必须明确返回 `finish_reason: "stop"`。
+- SSE 按 `definitions.chunk` 校验各 JSON 帧，依次拼接 `choices[0].delta.content`。允许正文分帧、增量角色为 `null` 或正文与 `stop` 同帧。最后一个 JSON 帧必须给出 `finish_reason: "stop"`，随后收到 `data: [DONE]` 才算完整。
+
+出现错误、缺少任一结束信号、断流或取消时，已有片段不能算完整回复。错误文案仅作示例。
+
+`service-http-v1` 只声明入口。`max_input_bytes: null` 表示上限未经验证。Worker 还须独立核验输入限制、模型与工具通道、隔离、取消及释放能力，再决定能否受管执行或复用。客户端断开不能证明实例已释放。
+
 ### DSH 受管执行入口
 
 DiOS Worker 通过 `node --disable-sigusr1 dist/task/managed.js` 执行一次任务。入口读取 Worker 提供的 `DIOS_RUN_ID`、`DIOS_ATTEMPT_ID` 和 `DIOS_WORK_INPUT`。输入仅接受 `{"prompt":"核对资料"}` 形式，UTF-8 上限 16 KiB。部署方提供 `TASK_CONFIG`，使用已有模型、工作区和系统提示词配置，显式设置 `task.tool_selection.tool_ids` 为 `[]`。执行提示取自 Worker。

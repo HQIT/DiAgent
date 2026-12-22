@@ -1,8 +1,11 @@
-/** 校验发布给调度器的 Task 配置、结果和事件 schema。 */
+/** 校验发布给调度器的 Task 与 Service 契约。 */
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { join } from 'node:path';
-import test from 'node:test';
+import { json } from 'node:stream/consumers';
+import test, { describe } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import Ajv from 'ajv';
 
@@ -141,6 +144,174 @@ test('task events carry their type-specific fields', async () => {
     assert.equal(validate(event), true, JSON.stringify({ event, errors: validate.errors }));
   }
   assert.equal(validate({ version: 1, seq: 6, at: 6, type: 'tool_started' }), false);
+});
+
+test('contract 0.2 accepts a Service HTTP adapter without Task capabilities', async () => {
+  const validate = new Ajv({ strict: false }).compile(await schema('adapter.schema.json'));
+  const adapter = {
+    contract_version: '0.2', id: 'example', version: '1.0',
+    harness: 'fixture', harness_version: '1.0', transport: 'service-http-v1', max_input_bytes: null,
+  };
+  for (const patch of [{}, { max_input_bytes: 128 }, { transport: 'task-files' }, { transport: 'jsonl-v1' }]) {
+    assert.ok(validate({ adapter: { ...adapter, ...patch }, capabilities: [] }), ajv.errorsText(validate.errors));
+  }
+  for (const patch of [
+    { transport: 'service-http-v2' }, { contract_version: '0.1' },
+    ...[0, -1, 1.5, true].map(max_input_bytes => ({ max_input_bytes })),
+  ]) assert.equal(validate({ adapter: { ...adapter, ...patch }, capabilities: [] }), false, JSON.stringify(patch));
+  assert.equal(validate({ adapter, capabilities: ['service-http-v1'] }), false);
+});
+
+describe('service-http-v1 text chat', { timeout: 10000 }, async () => {
+  const contract = await schema('service-http.schema.json');
+  const { request, response, stream, failure } = await schema('service-http.example.json');
+  ajv.addSchema(contract);
+  const input = ajv.getSchema(contract.$id);
+  const reply = ajv.getSchema(contract.$id + '#/definitions/response');
+  const chunk = ajv.getSchema(contract.$id + '#/definitions/chunk');
+  const { message } = response.choices[0];
+  const streaming = { ...request, stream: true };
+
+  test('multi-turn request and optional model reference', () => {
+    assert.deepEqual(request.messages.map(m => m.role), ['user', 'assistant', 'user']);
+    assert.equal(typeof request.model, 'string');
+    for (const invalid of [
+      { ...request, model: 42 }, { ...request, stream: 'false' }, { messages: [] },
+      { messages: [{ role: 'user' }] }, { messages: [{ role: 'bogus', content: 'text' }] },
+    ]) assert.equal(input(invalid), false, JSON.stringify(invalid));
+  });
+
+  test('JSON requires nonblank text and an explicit stop', () => {
+    assert.ok(reply(response), ajv.errorsText(reply.errors));
+    for (const choice of [
+      { message }, { message, finish_reason: null }, { message, finish_reason: 'length' },
+      { message: { ...message, content: '  ' }, finish_reason: 'stop' },
+    ]) assert.equal(reply({ choices: [choice] }), false, JSON.stringify(choice));
+    assert.equal(reply({ choices: [] }), false);
+    assert.equal(chunk(response), false);
+  });
+
+  test('SSE accepts nullable roles in split content and stop frames', () => {
+    for (const frame of [stream[1], stream.at(-2)]) {
+      assert.equal(frame.choices[0].delta.role, null);
+      assert.ok(chunk(frame), ajv.errorsText(chunk.errors));
+    }
+    assert.ok(chunk({ choices: [{ delta: { content: '收' } }] }));
+    assert.equal(chunk({ choices: [{ delta: { role: 'user' } }] }), false);
+  });
+
+  test('errors invalidate both JSON and chunks regardless of wording', () => {
+    assert.ok(failure.error);
+    for (const [validate, sample] of [[reply, response], [chunk, stream[0]]]) {
+      assert.equal(validate(failure), false);
+      for (const error of ['interrupted', { message: '模型超时' }]) {
+        assert.equal(validate({ ...sample, error }), false);
+      }
+    }
+  });
+
+  const event = frame => 'data: ' + (frame === '[DONE]' ? frame : JSON.stringify(frame)) + '\n\n';
+  const wire = stream.map(event).join('');
+  const partial = stream.slice(0, 2).map(event).join('');
+  const stop = event(stream.at(-2));
+  const done = event('[DONE]');
+
+  // Check the text fixture's SSE events, not individual TCP reads.
+  function replay(body) {
+    const events = body.split('\n\n');
+    assert.equal(events.pop(), '');
+    assert.equal(events.pop(), 'data: [DONE]');
+    let text = '';
+    for (const [i, line] of events.entries()) {
+      assert.ok(line.startsWith('data: '));
+      assert.notEqual(line, 'data: [DONE]');
+      const frame = JSON.parse(line.slice(6));
+      assert.ok(chunk(frame), ajv.errorsText(chunk.errors));
+      const choice = frame.choices[0];
+      assert.equal(choice.finish_reason === 'stop', i === events.length - 1);
+      text += choice.delta.content ?? '';
+    }
+    assert.ok(text.trim());
+    return text;
+  }
+
+  test('SSE allows a combined text/stop chunk and requires stop before DONE', () => {
+    const combined = { choices: [{ delta: message, finish_reason: 'stop' }] };
+    assert.equal(replay(event(combined) + done), message.content);
+    for (const invalid of [
+      stop + done, partial, partial + stop, partial + done, partial + stop + stop + done,
+      partial + done + stop, partial + done + stop + done, wire.slice(0, -1),
+      partial + event(failure) + done, partial + event(failure) + stop + done,
+    ]) assert.throws(() => replay(invalid), assert.AssertionError, invalid);
+  });
+
+  // Loopback only. No model, credentials or Worker are involved.
+  async function post(t, body, send, signal) {
+    assert.ok(input(body), ajv.errorsText(input.errors));
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    await once(server, 'listening');
+    const served = once(server, 'request').then(async ([req, res]) => {
+      assert.equal(req.method, 'POST');
+      assert.equal(req.url, '/v1/chat/completions');
+      assert.deepEqual(await json(req), body);
+      res.setHeader('Content-Type', body.stream ? 'text/event-stream' : 'application/json');
+      if (body.stream) res.write(partial);
+      send(res);
+    });
+    const requestResult = fetch('http://127.0.0.1:' + server.address().port + '/v1/chat/completions', {
+      method: 'POST', signal, body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' },
+    });
+    const [result] = await Promise.all([requestResult, served]);
+    return result;
+  }
+
+  for (const body of [request, { messages: request.messages }]) {
+    test('JSON matches split SSE ' + (body.model ? 'with model' : 'without model'), async t => {
+      const result = await post(t, body, res => res.end(JSON.stringify(response)));
+      assert.equal(result.headers.get('content-type'), 'application/json');
+      const complete = await result.json();
+      assert.ok(reply(complete));
+      const sse = await post(t, { ...body, stream: true }, res => res.end(wire.slice(partial.length)));
+      assert.equal(sse.headers.get('content-type'), 'text/event-stream');
+      assert.equal(replay(await sse.text()), complete.choices[0].message.content);
+    });
+  }
+
+  test('HTTP timeout before and after streaming begins', async t => {
+    const timeout = await post(t, request, res => res.writeHead(504).end(JSON.stringify({ detail: failure.error })));
+    assert.equal(timeout.status, 504);
+    assert.equal(reply(await timeout.json()), false);
+    const interrupted = await post(t, streaming, res => res.end(event(failure)));
+    assert.equal(interrupted.status, 200);
+    const failed = await interrupted.text();
+    assert.equal(failed, partial + event(failure));
+    assert.throws(() => replay(failed), assert.AssertionError);
+  });
+
+  for (const [cause, name] of [['disconnect', 'TypeError'], ['cancel', 'AbortError']]) {
+    test('partial SSE fails on ' + cause, async t => {
+      const controller = new AbortController();
+      let pending;
+      const held = await post(t, streaming, res => {
+        pending = { res, closed: once(res, 'close') };
+      }, controller.signal);
+      const reader = held.body.pipeThrough(new TextDecoderStream()).getReader();
+      let received = '';
+      while (received.length < partial.length) {
+        const part = await reader.read();
+        assert.equal(part.done, false);
+        received += part.value;
+      }
+      assert.equal(received, partial);
+      assert.throws(() => replay(received), assert.AssertionError);
+      if (cause === 'cancel') controller.abort();
+      else pending.res.destroy();
+      await assert.rejects(reader.read(), { name });
+      await pending.closed;
+    });
+  }
 });
 
 test('DSH declaration pins the shipped versions and only the existing task formats', async () => {

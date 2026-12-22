@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://diagent.local/schema/service-http.schema.json",
+  "title": "service-http-v1 text chat request",
+  "type": "object",
+  "required": ["messages"],
+  "properties": {
+    "model": { "type": "string", "description": "Optional model reference. Grants no access." },
+    "stream": { "type": "boolean", "default": false },
+    "messages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["role", "content"],
+        "properties": {
+          "role": { "enum": ["system", "user", "assistant", "tool"] },
+          "content": { "type": "string" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "response": {
+      "type": "object",
+      "required": ["choices"],
+      "not": { "required": ["error"] },
+      "properties": {
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["message", "finish_reason"],
+            "properties": {
+              "message": {
+                "type": "object",
+                "required": ["role", "content"],
+                "properties": {
+                  "role": { "const": "assistant" },
+                  "content": { "type": "string", "pattern": "\\S" }
+                }
+              },
+              "finish_reason": { "const": "stop" }
+            }
+          }
+        }
+      }
+    },
+    "chunk": {
+      "type": "object",
+      "required": ["choices"],
+      "not": { "required": ["error"] },
+      "properties": {
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["delta"],
+            "properties": {
+              "delta": {
+                "type": "object",
+                "properties": {
+                  "role": { "enum": ["assistant", null] },
+                  "content": { "type": ["string", "null"] }
+                }
+              },
+              "finish_reason": { "enum": [null, "stop"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

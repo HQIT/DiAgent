@@ -16,7 +16,7 @@
         "version": { "$ref": "#/definitions/version" },
         "harness": { "$ref": "#/definitions/name" },
         "harness_version": { "$ref": "#/definitions/version" },
-        "transport": { "enum": ["task-files", "jsonl-v1"] },
+        "transport": { "enum": ["task-files", "jsonl-v1", "service-http-v1"] },
         "max_input_bytes": { "type": ["integer", "null"], "minimum": 1, "description": "null means unverified, never unlimited" }
       }
     },

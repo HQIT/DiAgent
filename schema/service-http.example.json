@@ -1,0 +1,23 @@
+{
+  "request": {
+    "model": "fixture",
+    "messages": [
+      { "role": "user", "content": "下一条消息请回复收到" },
+      { "role": "assistant", "content": "好的" },
+      { "role": "user", "content": "测试消息" }
+    ]
+  },
+  "response": {
+    "choices": [
+      { "index": 0, "message": { "role": "assistant", "content": "收到" }, "finish_reason": "stop" }
+    ]
+  },
+  "failure": { "error": "Chat execution timed out" },
+  "stream": [
+    { "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": null }] },
+    { "choices": [{ "index": 0, "delta": { "role": null, "content": "收" }, "finish_reason": null }] },
+    { "choices": [{ "index": 0, "delta": { "content": "到" }, "finish_reason": null }] },
+    { "choices": [{ "index": 0, "delta": { "role": null, "content": null }, "finish_reason": "stop" }] },
+    "[DONE]"
+  ]
+}
