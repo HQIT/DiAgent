@@ -115,6 +115,13 @@ test('managed DSH binds one prompt and a v2 receipt to the original attempt and 
   const query = changes => run({ DIAGENT_TASK_RESUME_SESSION: session.session_id, ...changes }, '--get-result');
   const release = changes => run({ DIAGENT_TASK_RESUME_SESSION: session.session_id,
     DIAGENT_TASK_RECEIPT: final.result.evidence[0], TASK_CONFIG: '', ...changes }, '--release');
+  // Pin the v2 receipt independently of the producer and replay implementation.
+  const sha256 = value => createHash('sha256').update(value).digest('hex');
+  const expected = sha256(JSON.stringify([
+    env.DIOS_RUN_ID, env.DIOS_ATTEMPT_ID, sha256(env.DIOS_WORK_INPUT),
+    session.session_id, sha256(await readFile(receipt)),
+  ]));
+  assert.deepEqual(final.result.evidence, ['sha256:' + expected]);
   const [snapshot] = await query();
   assert.equal(task.child.exitCode, null);
   assert.equal(snapshot.status, 'completed');
@@ -213,12 +220,67 @@ async function managedStopFixture(context, setup, extra = {}) {
   return { dir, stdout: first.stdout, query, release };
 }
 
+test('managed queries and release reject swapped bindings and seals before cleanup', async context => {
+  const { dir, query, release } = await managedStopFixture(context, '', { DIAGENT_TASK_MODEL_REFRESH_PATH: '/missing/refresh' });
+  const binding = join(dir, 'binding.json');
+  const original = JSON.parse(await readFile(binding, 'utf8'));
+  const seal = join(dir, 'failed.sha256');
+  const digest = await readFile(seal, 'utf8');
+  const receipt = 'sha256:' + digest;
+  const failure = await query();
+  assert.deepEqual(failure.evidence, [receipt]);
+
+  const rejected = error => error.code === 1 &&
+    JSON.parse(error.stdout).code === 'AGENT_EXECUTION_REJECTED';
+  for (const change of [{ attempt: 'another' }, { session_id: '' }, { hash: 'changed' }]) {
+    await writeFile(binding, JSON.stringify({ ...original, ...change }));
+    await assert.rejects(query(), rejected);
+    await assert.rejects(release(receipt), rejected);
+  }
+  await writeFile(binding, JSON.stringify(original));
+  await writeFile(seal, receipt);
+  await assert.rejects(query(), rejected);
+  await assert.rejects(release(receipt), rejected);
+  await writeFile(seal, digest);
+  await assert.rejects(release(digest), rejected);
+  assert.deepEqual(await query(), failure);
+  assert.ok(!(await readdir(dir)).includes('release'));
+  assert.deepEqual(await readdir(join(dir, 'private')), []);
+});
+
+test('managed release never retries cleanup after an exclusive claim without a valid outcome', async context => {
+  const { dir, query, release } = await managedStopFixture(context, '', { DIAGENT_TASK_MODEL_REFRESH_PATH: '/missing/refresh' });
+  const [receipt] = (await query()).evidence;
+  const digest = receipt.slice('sha256:'.length);
+  const marker = join(dir, 'release');
+  const outcome = join(marker, 'outcome.json');
+  const scratch = join(dir, 'private');
+  // Simulate exit between exclusive mkdir and outcome publication.
+  await mkdir(marker);
+  assert.equal((await release(receipt)).status, 'incomplete');
+  await writeFile(outcome, '');
+  assert.equal((await release(receipt)).status, 'incomplete');
+  for (const prior of [
+    { receipt: 'other', status: 'released' },
+    { receipt: digest, status: 'completed' },
+  ]) {
+    await writeFile(outcome, JSON.stringify(prior));
+    await assert.rejects(release(receipt), error =>
+      JSON.parse(error.stdout).code === 'AGENT_EXECUTION_REJECTED');
+    assert.deepEqual(JSON.parse(await readFile(outcome)), prior);
+  }
+  assert.deepEqual(await readdir(scratch), []);
+});
+
 test('managed release requires isolation when model broker cleanup is unconfirmed', async context => {
   const { dir, query, release } = await managedStopFixture(context, '', { DIAGENT_TASK_MODEL_REFRESH_PATH: '/missing/refresh' });
   const failure = await query();
   assert.equal(failure.status, 'failed');
   assert.equal((await release(failure.evidence[0])).status, 'quarantined');
   const record = join(dir, 'release', 'outcome.json');
+  const prior = await readFile(record, 'utf8');
+  assert.equal((await release(failure.evidence[0])).status, 'quarantined');
+  assert.equal(await readFile(record, 'utf8'), prior);
   await rename(record, record + '.pending');
   assert.equal((await release(failure.evidence[0])).status, 'incomplete');
   await writeFile(record, '{}');
