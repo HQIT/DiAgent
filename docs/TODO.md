@@ -6,6 +6,8 @@
 
 ## 统一运行契约 0.2
 
+- [x] [Service HTTP 声明](../schema/adapter.schema.json)与[文本样例](../schema/service-http.example.json)保留 Task 兼容。本轮规定 JSON 明确 stop，SSE 先 stop 再 DONE。model 可选且不授予权限。代码与设计自审后 Node 24、26 专项各 23 项通过，含错误、断流和取消。跨仓 11 组声明一致，6 组准入反例被拒。短路径容器恢复测试 112 项通过。真实镜像通道、撤权与释放另验。
+
 - [x] 受管模型通道 `model-socket-v1`。代码评审后改为关闭转发两端再检查取消，保留直连测试。设计评审确认宿主授权、容器断网和逐轮释放。Linux 构建和 6 项定向测试通过。Docker 联验中，同一 DSH 连续完成 5 项工作，ecnu-max 经 Worker 调用，5 个独立会话，审批后工具执行一次。
 
 - [x] [常驻工具](../tests/managed-resident.test.mjs)。每次工作重新绑定 Worker 会话，关闭旧通道后才允许首次释放。代码和设计评审补充了释放重查及工具目录变化约束。Linux 构建和 4 项定向测试通过，覆盖同进程两次 MCP 调用、监听重建和释放重查。审批、工具目录版本及动态工具凭据由 DiOS 管理。
