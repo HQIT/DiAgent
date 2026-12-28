@@ -5,6 +5,10 @@
 - 触发：立即一次 / 定时(cron) / 周期(interval)
 """
 
+from ..entry_capabilities import check_manual_entry
+
+check_manual_entry("task")
+
 from .config_schema import (
     TaskConfig,
     TaskOutputConfig,
