@@ -63,24 +63,28 @@ class EntryTests(unittest.TestCase):
                 select(deployment(task=item), managed=True)
 
     def test_preflight_before_application_imports(self):
-        config = deployment(task=entry("task-files"))
-        code = ("import os,json; from app.entry_capabilities import select; "
-                "select(json.loads(os.environ['DIAGENT_DEPLOYMENT']))")
-        for module, expected in [(code, None), ("import app.task", "deepagents"),
-                                 ("import app.main", "entry")]:
-            process = subprocess.run([sys.executable, "-BS", "-c", module], capture_output=True,
-                                     env=dict(os.environ, DIAGENT_DEPLOYMENT=json.dumps(config)), text=True)
-            if expected:
-                self.assertNotEqual(process.returncode, 0)
-                self.assertIn(expected, process.stderr)
-            else:
-                self.assertEqual(process.returncode, 0, process.stderr)
-
-    def test_no_fallback_to_installed_framework(self):
-        config = deployment(task=entry("task-files", harness="pydantic-ai"))
-        config["framework"] = "pydantic-ai"
-        select(config)
-        process = subprocess.run([sys.executable, "-BS", "-c", "import app.task"], capture_output=True,
-                                 env=dict(os.environ, DIAGENT_DEPLOYMENT=json.dumps(config)), text=True)
-        self.assertIn("pydantic-ai", process.stderr)
-        self.assertNotIn("No module named", process.stderr)
+        both = deployment(task=entry("task-files"), service=entry("service-http-v1"))
+        spec = json.dumps(both)
+        other = deployment(task=entry("task-files", harness="pydantic-ai"))
+        other["framework"] = "pydantic-ai"
+        select(other)
+        code = ("import os,json,sys; from app.entry_capabilities import select; "
+                "select(json.loads(os.environ['DIAGENT_DEPLOYMENT'])); "
+                "assert not set(sys.modules).intersection({'app.main','app.task','deepagents','pydantic_ai','fastapi'})")
+        cases = [
+            (code, spec, None),
+            ("import app.task", spec, "PackageNotFoundError: No package metadata was found for deepagents"),
+            ("import app.main", spec, "ValueError: Manual entry mismatch"),
+            ("import app.task", spec.replace('{"framework"', '{"entry":"service","framework"'),
+             "ValueError: Duplicate deployment field"),
+            ("import app.task", json.dumps(other), "ValueError: pydantic-ai not available in this launcher"),
+        ]
+        for module, raw, expected in cases:
+            with self.subTest(expected=expected):
+                process = subprocess.run([sys.executable, "-BS", "-c", module], capture_output=True,
+                                         env=dict(os.environ, DIAGENT_DEPLOYMENT=raw), text=True)
+                if expected:
+                    self.assertNotEqual(process.returncode, 0)
+                    self.assertTrue(process.stderr.rstrip().endswith(expected), process.stderr)
+                else:
+                    self.assertEqual(process.returncode, 0, process.stderr)
