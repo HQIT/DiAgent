@@ -12,6 +12,40 @@
 - **多触发方式**: 支持 once（单次）/ schedule（定时）/ interval（周期）执行
 - **Docker 部署**: 开箱即用的容器化执行，无需本地环境配置
 
+## 部署入口预检
+
+在导入应用前使用标准库模块 `app.entry_capabilities.select(deployment)` 检查部署描述。
+`framework` 显式选 `deepagents` 或 `pydantic-ai`，`entry` 选 `task` 或 `service`。
+`entries` 可列一项或两项。每项都指定受审包名、传输、所需能力和该入口的包锁。
+下例展示单项手动部署的声明投影，版本须与实际安装一致。
+
+```json
+{
+  "framework": "deepagents", "entry": "task",
+  "entries": {"task": {
+    "package": "agent", "transport": "task-files", "requires": [],
+    "lock": {"roots": [{"name": "agent"}], "packages": [{"manifest": {
+      "kind": "harness", "name": "agent",
+      "declaration": {"capabilities": [], "adapter": {
+        "contract_version": "0.2", "id": "agent", "version": "1",
+        "harness": "deepagents", "harness_version": "0.7.58",
+        "transport": "task-files", "max_input_bytes": null
+      }}
+    }}]}
+  }}
+}
+```
+
+每项只认唯一带 adapter 的 harness 根包，普通依赖或其他入口不能补足能力。
+Task 可声明 `task-files` 或 `jsonl-v1`，无需 HTTP。选择文本 Service 时声明
+`service-http-v1`，使用 `POST /v1/chat/completions`。预检返回所选根的 declaration。
+`select(deployment, managed=True)` 另核正整数输入上限、上下文隔离、工具拦截及取消确认。
+实际受管执行仍须 Worker 核实完整包锁、授权和运行条件。
+
+在启动手动命令之前将上述 JSON 作为 `DIAGENT_DEPLOYMENT` 环境变量传入。
+现有手动命令仅实现 DeepAgents 文件任务和文本服务，要求 `requires` 为空。
+所选实现缺失或不匹配时启动失败。未设置变量时保留旧手动用法，不能用于受管降级。
+
 ## 快速开始
 
 ### 1. 准备配置文件

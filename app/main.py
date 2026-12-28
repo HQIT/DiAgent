@@ -1,5 +1,9 @@
 """FastAPI应用入口"""
 
+from .entry_capabilities import check_manual_entry
+
+check_manual_entry("service")
+
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
