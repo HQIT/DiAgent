@@ -5,40 +5,58 @@
 
 import asyncio
 import time
-from typing import Optional
 from collections import OrderedDict
+from weakref import WeakValueDictionary
 
-from loguru import logger
+from fastapi import HTTPException, Request
 
 from ..schemas.openai_types import ChatMessage
+
+
+class _Record(dict):
+    """Uncommitted first turns keep a weakly indexed record alive until they finish."""
 
 
 class SessionStore:
     """内存会话存储，带 TTL 和 LRU 淘汰"""
 
-    def __init__(self, ttl: int = 86400, max_sessions: int = 200, max_messages: int = 50):
+    def __init__(self, ttl: int = 86400, max_sessions: int = 200, max_messages: int = 50, *, owner=None):
+        self._owner = owner
         self._ttl = ttl
         self._max_sessions = max_sessions
         self._max_messages = max_messages
         self._sessions: OrderedDict[str, dict] = OrderedDict()
         self._lock = asyncio.Lock()
+        self._pending = WeakValueDictionary()
 
     async def get_messages(self, session_id: str) -> list[ChatMessage]:
+        history, _ = await self.begin_turn(session_id)
+        return history
+
+    async def begin_turn(self, session_id: str):
         async with self._lock:
+            self._evict()
+            now = time.time()
             entry = self._sessions.get(session_id)
             if entry is None:
-                return []
-            if time.time() - entry["last_access"] > self._ttl:
-                self._sessions.pop(session_id, None)
-                return []
-            entry["last_access"] = time.time()
-            self._sessions.move_to_end(session_id)
-            return list(entry["messages"])
+                entry = self._pending.get(session_id)
+                if entry is None or now - entry["last_access"] > self._ttl:
+                    entry = self._pending[session_id] = _Record(messages=[], created=now, last_access=now)
+            else:
+                entry["last_access"] = now
+                self._sessions.move_to_end(session_id)
+            return list(entry["messages"]), entry
 
-    async def append_messages(self, session_id: str, messages: list[ChatMessage]) -> None:
+    async def append_messages(self, session_id: str, messages: list[ChatMessage], *, binding=None) -> None:
         async with self._lock:
+            self._evict()
+            if self._owner is not None and getattr(self._owner, "session_store", None) is not self:
+                return
+            current = self._sessions.get(session_id) or self._pending.get(session_id)
+            if binding is not None and (binding is not current or time.time() - binding["last_access"] > self._ttl):
+                return
             if session_id not in self._sessions:
-                self._sessions[session_id] = {
+                self._sessions[session_id] = self._pending.pop(session_id, None) or {
                     "messages": [],
                     "created": time.time(),
                     "last_access": time.time(),
@@ -53,7 +71,12 @@ class SessionStore:
 
     async def delete_session(self, session_id: str) -> bool:
         async with self._lock:
-            return self._sessions.pop(session_id, None) is not None
+            return (self._sessions.pop(session_id, None) or self._pending.pop(session_id, None)) is not None
+
+    async def close(self):
+        async with self._lock:
+            self._sessions.clear()
+            self._pending.clear()
 
     async def list_sessions(self) -> list[dict]:
         async with self._lock:
@@ -81,16 +104,8 @@ class SessionStore:
             self._sessions.popitem(last=False)
 
 
-_store: Optional[SessionStore] = None
-
-
-def get_session_store() -> SessionStore:
-    global _store
-    if _store is None:
-        from ..config import get_settings
-        settings = get_settings()
-        _store = SessionStore(
-            ttl=settings.session_ttl,
-            max_messages=settings.max_history_messages,
-        )
-    return _store
+def get_session_store(request: Request) -> SessionStore:
+    store = getattr(request.app.state, "session_store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="Manual session history unavailable")
+    return store

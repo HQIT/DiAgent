@@ -1,7 +1,6 @@
 """OpenAI 兼容的 Chat Completions 端点"""
 
-import uuid
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
@@ -14,18 +13,18 @@ router = APIRouter(prefix="/v1", tags=["Chat"])
 
 
 @router.post("/chat/completions")
-async def chat_completions(request: ExtendedChatRequest):
+async def chat_completions(request: ExtendedChatRequest, http: Request):
     """OpenAI 兼容的聊天补全 API
 
     支持 session_id 维护多轮对话上下文。
     """
     session_id = request.session_id
-    store = get_session_store()
 
     messages = list(request.messages)
 
     if session_id:
-        history = await store.get_messages(session_id)
+        store = get_session_store(http)
+        history, binding = await store.begin_turn(session_id)
         if history:
             system_msgs = [m for m in messages if m.role == "system"]
             user_msgs = [m for m in messages if m.role != "system"]
@@ -73,7 +72,7 @@ async def chat_completions(request: ExtendedChatRequest):
                         ChatMessage(role="assistant", content="".join(collected))
                     )
                 if save_msgs:
-                    await store.append_messages(session_id, save_msgs)
+                    await store.append_messages(session_id, save_msgs, binding=binding)
 
         return StreamingResponse(
             _stream_and_save(),
@@ -100,5 +99,5 @@ async def chat_completions(request: ExtendedChatRequest):
                     ChatMessage(role="assistant", content=assistant_content)
                 )
             if save_msgs:
-                await store.append_messages(session_id, save_msgs)
+                await store.append_messages(session_id, save_msgs, binding=binding)
         return result

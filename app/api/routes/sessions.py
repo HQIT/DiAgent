@@ -1,6 +1,6 @@
 """会话管理端点"""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from ...session.store import get_session_store
 
@@ -8,17 +8,15 @@ router = APIRouter(prefix="/v1", tags=["Sessions"])
 
 
 @router.get("/sessions")
-async def list_sessions():
+async def list_sessions(store=Depends(get_session_store)):
     """列出所有活跃会话"""
-    store = get_session_store()
     sessions = await store.list_sessions()
     return {"sessions": sessions}
 
 
 @router.get("/sessions/{session_id}")
-async def get_session(session_id: str):
+async def get_session(session_id: str, store=Depends(get_session_store)):
     """获取指定会话的消息历史"""
-    store = get_session_store()
     messages = await store.get_messages(session_id)
     if not messages:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -29,9 +27,8 @@ async def get_session(session_id: str):
 
 
 @router.delete("/sessions/{session_id}")
-async def delete_session(session_id: str):
+async def delete_session(session_id: str, store=Depends(get_session_store)):
     """删除指定会话"""
-    store = get_session_store()
     deleted = await store.delete_session(session_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found")

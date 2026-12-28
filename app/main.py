@@ -9,6 +9,7 @@ from loguru import logger
 import sys
 
 from .config import get_settings
+from .session.store import SessionStore
 from .api.routes import chat, tools, sessions, events
 from .mcp.client import get_mcp_client, _mcp_client
 
@@ -38,7 +39,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"MCP客户端初始化失败: {e}")
     
-    yield
+    store = SessionStore(ttl=settings.session_ttl, max_messages=settings.max_history_messages, owner=app.state)
+    if hasattr(app.state, "session_store"):
+        raise RuntimeError("Manual sessions already active")
+    app.state.session_store = store
+    try:
+        yield
+    finally:
+        if getattr(app.state, "session_store", None) is store:
+            del app.state.session_store
+        await store.close()
     
     # 关闭时清理资源
     logger.info("正在关闭服务...")
