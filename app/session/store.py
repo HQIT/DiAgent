@@ -106,6 +106,6 @@ class SessionStore:
 
 def get_session_store(request: Request) -> SessionStore:
     store = getattr(request.app.state, "session_store", None)
-    if store is None:
+    if not isinstance(store, SessionStore) or store._owner is not request.app.state:
         raise HTTPException(status_code=503, detail="Manual session history unavailable")
     return store

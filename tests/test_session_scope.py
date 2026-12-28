@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, HTTPStatusError
 
 from app.main import create_app, lifespan
 from app.schemas.openai_types import ChatCompletionResponse, ChatMessage, Choice
@@ -90,6 +90,18 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
             self.finish.set()
             await task
             self.assertEqual(await old.list_sessions(), [])
+
+    async def test_foreign_store(self):
+        async with lifespan(self.app), lifespan(self.other):
+            await self.send(self.b, "B")
+            for wrong in (self.other.state.session_store, SessionStore()):
+                self.app.state.session_store = wrong
+                self.assertEqual((await self.a.get("/v1/sessions")).status_code, 503)
+                self.assertEqual((await self.a.get(PATH)).status_code, 503)
+                self.assertEqual((await self.a.delete(PATH)).status_code, 503)
+                with self.assertRaisesRegex(HTTPStatusError, "503"):
+                    await self.send(self.a, "A")
+            self.assertEqual(await self.history(self.b), ["B", "B"])
 
     async def test_limits(self):
         store = SessionStore(ttl=10, max_sessions=1, max_messages=1)
